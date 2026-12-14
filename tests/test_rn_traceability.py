@@ -1196,3 +1196,122 @@ class TestTransparenciaDelCatalogo:
         salida = capsys.readouterr().out
         assert "Catalogo explicito:" in salida
         assert "Solo en codigo:" in salida
+
+
+class TestVinculoSinEvasion:
+    """Mencionar la RN no es vinculo: la prueba debe tocar lo declarado."""
+
+    def _proyecto_con_app(self, project: Path) -> None:
+        """RN-001 declarada en 'validar' dentro de src/app.py."""
+        _write_file(
+            project / "src" / "app.py",
+            """
+def validar(valor):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return valor * 2
+
+
+def otra_en_mismo_modulo(valor):
+    return valor
+""",
+        )
+        _write_file(
+            project / "otro.py",
+            """
+def otra_funcion(valor):
+    return valor
+""",
+        )
+
+    def test_mencion_en_comentario_no_es_full(self, project: Path) -> None:
+        """Un comentario '# RN-001' en una prueba ajena NO acredita la RN."""
+        self._proyecto_con_app(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from otro import otra_funcion\n\n\n"
+            "def test_ajena():\n"
+            "    # RN-001\n"
+            "    assert otra_funcion(1) == 2\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_mencion_en_docstring_no_es_full(self, project: Path) -> None:
+        """Un docstring 'RN-001' en una prueba ajena NO acredita la RN."""
+        self._proyecto_con_app(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from otro import otra_funcion\n\n\n"
+            "def test_ajena():\n"
+            '    """RN-001."""\n'
+            "    assert otra_funcion(1) == 2\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_archivo_dedicado_con_prueba_ajena_no_es_full(self, project: Path) -> None:
+        """Archivo dedicado a la RN con prueba inutil + prueba ajena -> PARTIAL."""
+        self._proyecto_con_app(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            '"""RN-001."""\n\nfrom otro import otra_funcion\n\n\n'
+            "def test_inutil():\n"
+            "    assert True\n\n\n"
+            "def test_ajena():\n"
+            "    assert otra_funcion(1) == 2\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_otro_simbolo_del_modulo_declarado_no_es_full(self, project: Path) -> None:
+        """'from app import otra_en_mismo_modulo' no acredita 'app:validar'."""
+        self._proyecto_con_app(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import otra_en_mismo_modulo\n\n\n"
+            "def test_ajena():\n"
+            '    """RN-001."""\n'
+            "    assert otra_en_mismo_modulo(1) == 2\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_simbolo_declarado_si_es_full(self, project: Path) -> None:
+        """'from app import validar' (la funcion declarada) si acredita."""
+        self._proyecto_con_app(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_real():\n"
+            "    assert validar(5) == 10\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_integracion_de_aplicacion_es_full(self, project: Path) -> None:
+        """Un test de integracion que maneja la app e importa codigo propio es FULL."""
+        _write_file(
+            project / "src" / "views.py",
+            """
+def ticket_create():
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    pass
+""",
+        )
+        _write_file(
+            project / "conftest.py",
+            """
+def make_auth_client(user):
+    return user
+""",
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            '"""RN-001."""\n\nfrom conftest import make_auth_client\n\n\n'
+            "def test_algo():\n"
+            "    client = make_auth_client('u')\n"
+            "    resp = client.get('/x')\n"
+            "    assert resp == 200\n",
+        )
+        assert _estado(project) == "FULL"

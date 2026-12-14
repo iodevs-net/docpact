@@ -203,6 +203,7 @@ class AnalisisPrueba:
     cadenas_llamadas: frozenset[str] = frozenset()
     importaciones: tuple[tuple[str, str], ...] = ()
     referencias_archivo: frozenset[str] = frozenset()
+    atributos_usados: frozenset[str] = frozenset()
 
 
 # ── Utilidades AST ──────────────────────────────────────────────────────────
@@ -1019,6 +1020,68 @@ def _referencias_de_archivo(nodo: ast.AST) -> frozenset[str]:
     return frozenset(referencias)
 
 
+def _atributos_de_cadena(nodo: ast.AST) -> frozenset[str]:
+    """Cadenas punteadas de los accesos a atributo ('settings.MIDDLEWARE')."""
+    resultado: set[str] = set()
+    for sub in ast.walk(nodo):
+        if isinstance(sub, ast.Attribute):
+            cadena = _cadena_de_atributo(sub)
+            if cadena:
+                resultado.add(cadena)
+    return frozenset(resultado)
+
+
+def _funciones_de_modulo(
+    tree: ast.Module,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Helpers definidos a nivel de modulo (todo lo que no sea test_*)."""
+    mapa: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for nodo in tree.body:
+        if (
+            isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and not nodo.name.startswith("test_")
+        ):
+            mapa[nodo.name] = nodo
+    return mapa
+
+
+def _fusionar_helpers(
+    ctx: _Contexto,
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    cache: dict[str, _Contexto],
+) -> tuple[set[str], set[str], list[ast.AST]]:
+    """Incorpora las llamadas de los helpers de modulo que el test invoca.
+
+    Un helper del mismo archivo es codigo alcanzable de la prueba: sus
+    llamadas, imports y atributos son parte de lo que la prueba ejercita.
+    Devuelve (llamadas, cadenas, nodos de los helpers alcanzados).
+    """
+    llamadas = set(ctx.llamadas)
+    cadenas = set(ctx.cadenas)
+    alcanzados: list[ast.AST] = []
+    pendientes = set(ctx.llamadas)
+    visitados: set[str] = set()
+    while pendientes:
+        nombre = pendientes.pop()
+        if nombre in visitados:
+            continue
+        visitados.add(nombre)
+        nodo = helpers.get(nombre)
+        if nodo is None:
+            continue
+        helper_ctx = cache.get(nombre)
+        if helper_ctx is None:
+            helper_ctx = _Contexto()
+            _procesar_bloque(nodo.body, helper_ctx)
+            cache[nombre] = helper_ctx
+        nuevas = helper_ctx.llamadas - llamadas
+        llamadas |= helper_ctx.llamadas
+        cadenas |= helper_ctx.cadenas
+        pendientes |= nuevas
+        alcanzados.append(nodo)
+    return llamadas, cadenas, alcanzados
+
+
 def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
     """Analiza todas las funciones test_* de un archivo de pruebas."""
     try:
@@ -1027,20 +1090,29 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
         return []
 
     importaciones = _importaciones(tree)
+    helpers = _funciones_de_modulo(tree)
+    cache_helpers: dict[str, _Contexto] = {}
     analisis: list[AnalisisPrueba] = []
 
     for nodo, clase in _funciones_de_prueba(tree):
         ctx = _analizar_funcion(nodo, clase)
         segmento = ast.get_source_segment(source, nodo) or ""
         rn_refs = frozenset(_RN_REFERENCE_PATTERN.findall(segmento))
-        simbolos = frozenset(ctx.llamadas)
-        cadenas = frozenset(ctx.cadenas)
+        llamadas, cadenas, helpers_alcanzados = _fusionar_helpers(
+            ctx, helpers, cache_helpers
+        )
+        simbolos = frozenset(llamadas)
+        atributos = set(_atributos_de_cadena(nodo))
+        for helper in helpers_alcanzados:
+            atributos |= _atributos_de_cadena(helper)
+        atributos_conocidas = frozenset(atributos)
+        referencias = set(cadenas) | atributos_conocidas
         usadas = tuple(
             (simbolo, modulo)
             for simbolo, modulo in sorted(importaciones.items())
             if simbolo in simbolos
-            or simbolo in cadenas
-            or any(cadena.startswith(simbolo + ".") for cadena in cadenas)
+            or simbolo in referencias
+            or any(cadena.startswith(simbolo + ".") for cadena in referencias)
         )
         if ctx.terminador == "omitida":
             motivo = "omitida por decorador de skip/xfail"
@@ -1059,9 +1131,10 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
                 motivo=motivo,
                 rn_refs=rn_refs,
                 simbolos_llamados=simbolos,
-                cadenas_llamadas=cadenas,
+                cadenas_llamadas=frozenset(cadenas),
                 importaciones=usadas,
                 referencias_archivo=_referencias_de_archivo(nodo),
+                atributos_usados=atributos_conocidas,
             )
         )
     return analisis

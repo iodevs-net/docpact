@@ -72,6 +72,48 @@ _PREFIJOS_GENERICOS = frozenset({"src", "lib"})
 # Contenedores genericos: su raiz no identifica un paquete del proyecto.
 _CONTENEDORES_GENERICOS = frozenset({"src", "tests", "lib", "pkg"})
 
+# Metodos HTTP que delatan una peticion a la aplicacion.
+_METODOS_HTTP = frozenset({"delete", "get", "head", "options", "patch", "post", "put"})
+
+# Raices de un receptor HTTP del proyecto ('client.get', 'self.client.post').
+_RAICES_CLIENTE = frozenset({
+    "api_client",
+    "auth_client",
+    "client",
+    "http_client",
+    "self",
+    "test_client",
+})
+
+# Funciones que fabrican o invocan la aplicacion bajo prueba.
+_FABRICAS_INTEGRACION = frozenset({
+    "APIClient",
+    "AsyncClient",
+    "Client",
+    "TestClient",
+    "call_command",
+    "make_auth_client",
+    "override_settings",
+})
+
+# Marcas en el nombre del archivo que lo anclan a la aplicacion.
+_MARCAS_DE_ANCLA = (
+    "command",
+    "config",
+    "form",
+    "middleware",
+    "setting",
+    "template",
+    "url",
+    "view",
+)
+
+# Extensiones de plantilla.
+_EXTENSIONES_PLANTILLA = frozenset({".html", ".j2", ".jinja", ".jinja2", ".tmpl"})
+
+# Stack de la aplicacion web (integracion HTTP).
+_STACK_APLICACION = frozenset({"django", "rest_framework"})
+
 
 class CoverageStatus(Enum):
     """Estado de cobertura de una RN."""
@@ -479,11 +521,45 @@ class _UnidadDeclarada:
     modules: frozenset[str] = frozenset()
     files: frozenset[str] = frozenset()
     packages: frozenset[str] = frozenset()
+    funciones_por_modulo: tuple[tuple[str, frozenset[str]], ...] = ()
 
     @property
     def declara_archivos(self) -> bool:
         """True si la RN declara archivos de codigo concretos."""
         return bool(self.files)
+
+    def funciones_de(self, modulo: str) -> frozenset[str]:
+        """Funciones declaradas en ese modulo concreto (no en otro)."""
+        for nombre, funciones in self.funciones_por_modulo:
+            if nombre == modulo:
+                return funciones
+        return frozenset()
+
+
+def _modulos_de_ruta(ruta: PurePosixPath) -> set[str]:
+    """Modulos que representa un archivo ('src/app.py' -> 'app')."""
+    partes = [parte for parte in ruta.parts if parte not in (".", "")]
+    while partes and partes[0] in _PREFIJOS_GENERICOS:
+        partes.pop(0)
+    if not partes:
+        return set()
+    modulos = {ruta.stem}
+    if len(partes) > 1:
+        modulos.add(".".join(partes[:-1] + [ruta.stem]))
+    return modulos
+
+
+def _paquete_de_ruta(ruta: PurePosixPath) -> str:
+    """Paquete raiz de un archivo ('' si no es un paquete del proyecto)."""
+    partes = [parte for parte in ruta.parts if parte not in (".", "")]
+    while partes and partes[0] in _PREFIJOS_GENERICOS:
+        partes.pop(0)
+    if len(partes) < 2:
+        return ""
+    raiz = partes[0]
+    if raiz in _CONTENEDORES_GENERICOS:
+        return ""
+    return raiz
 
 
 def _unidad_declarada(declarations: list[dict]) -> _UnidadDeclarada:
@@ -493,41 +569,50 @@ def _unidad_declarada(declarations: list[dict]) -> _UnidadDeclarada:
     (src/app.py -> 'app'; soporte/services/horas.py -> 'soporte.services.horas'
     y 'horas'). 'files' son las rutas relativas y sus nombres de archivo.
     'packages' son los paquetes raiz, excluidos los contenedores genericos.
+    'funciones_por_modulo' dice que funcion declara cada modulo: sin eso no
+    se puede distinguir 'from app import validar' (la unidad declarada) de
+    'from app import otra_en_mismo_modulo' (un simbolo cualquiera).
     """
     functions: set[str] = set()
     modules: set[str] = set()
     files: set[str] = set()
     packages: set[str] = set()
+    por_modulo: dict[str, set[str]] = {}
 
     for declaration in declarations:
         funcion = str(declaration.get("function") or "").strip()
-        if funcion and not funcion.startswith("__"):
-            functions.add(funcion)
-
         archivo = str(declaration.get("file") or "").strip()
+
         if not archivo:
+            if funcion and not funcion.startswith("__"):
+                functions.add(funcion)
             continue
+
         ruta = PurePosixPath(archivo)
         files.add(ruta.as_posix())
         files.add(ruta.name)
 
-        partes = [parte for parte in ruta.parts if parte not in (".", "")]
-        while partes and partes[0] in _PREFIJOS_GENERICOS:
-            partes.pop(0)
-        if not partes:
+        modulos_de_archivo = _modulos_de_ruta(ruta)
+        if not modulos_de_archivo:
             continue
-        modules.add(ruta.stem)
-        if len(partes) > 1:
-            modules.add(".".join(partes[:-1] + [ruta.stem]))
-            raiz = partes[0]
-            if raiz not in _CONTENEDORES_GENERICOS:
-                packages.add(raiz)
+        modules |= modulos_de_archivo
+        paquete = _paquete_de_ruta(ruta)
+        if paquete:
+            packages.add(paquete)
+        if funcion and not funcion.startswith("__"):
+            functions.add(funcion)
+            for modulo in modulos_de_archivo:
+                por_modulo.setdefault(modulo, set()).add(funcion)
 
     return _UnidadDeclarada(
         functions=frozenset(functions),
         modules=frozenset(modules),
         files=frozenset(files),
         packages=frozenset(packages),
+        funciones_por_modulo=tuple(
+            (modulo, frozenset(funciones))
+            for modulo, funciones in sorted(por_modulo.items())
+        ),
     )
 
 
@@ -549,57 +634,68 @@ def _nodos_de_prueba(
     return nodos
 
 
-def _usa_simbolo_distintivo(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
-    """True si la prueba usa un simbolo o modulo DECLARADO de forma exacta."""
+def _es_archivo_de_prueba(ruta: str) -> bool:
+    """True si la ruta apunta a un archivo de prueba (no a la unidad declarada)."""
+    camino = PurePosixPath(ruta)
+    return camino.name.startswith("test_") or "tests" in camino.parts
+
+
+def _es_archivo_de_ancla(ruta: str) -> bool:
+    """True si el archivo participa en la aplicacion (vista, config, comando...).
+
+    Se mira la ruta completa, no solo el nombre: un comando vive en
+    'soporte/management/commands/verificar_sla.py'.
+    """
+    camino = PurePosixPath(ruta)
+    if camino.suffix.lower() in _EXTENSIONES_PLANTILLA:
+        return True
+    ubicacion = camino.as_posix().lower()
+    return any(marca in ubicacion for marca in _MARCAS_DE_ANCLA)
+
+
+def _invoca_funcion_declarada(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
+    """True si la prueba invoca o referencia una funcion declarada."""
     if prueba.simbolos_llamados & unidad.functions:
         return True
-    for _simbolo, modulo in prueba.importaciones:
-        if modulo in unidad.modules:
-            return True
     for cadena in prueba.cadenas_llamadas:
-        if any(
-            cadena == modulo or cadena.startswith(modulo + ".")
-            for modulo in unidad.modules
-        ):
-            return True
-        if any(
-            cadena == funcion or cadena.endswith("." + funcion)
-            for funcion in unidad.functions
-        ):
+        for funcion in unidad.functions:
+            if cadena == funcion or cadena.endswith("." + funcion):
+                return True
+    return False
+
+
+def _importa_modulo_declarado(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
+    """True si la prueba importa del modulo declarado lo que la RN declara.
+
+    Si el modulo declara funciones concretas, el simbolo importado debe ser
+    una de ellas: importar OTRO simbolo del mismo modulo no acredita la RN
+    porque el test nunca toco la unidad declarada.
+    """
+    for simbolo, modulo in prueba.importaciones:
+        if modulo not in unidad.modules:
+            continue
+        funciones = unidad.funciones_de(modulo)
+        if not funciones or simbolo in funciones:
             return True
     return False
 
 
-def _referencia_modulo(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
-    """True si la prueba importa simbolos de un modulo o paquete declarado."""
+def _importa_paquete_declarado(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
+    """True si la prueba importa de un modulo del paquete declarado."""
     for _simbolo, modulo in prueba.importaciones:
-        if modulo in unidad.modules:
-            return True
-        if any(
-            modulo == paquete or modulo.startswith(paquete + ".")
-            for paquete in unidad.packages
-        ):
-            return True
-    for cadena in prueba.cadenas_llamadas:
-        if any(
-            cadena == modulo or cadena.startswith(modulo + ".")
-            for modulo in unidad.modules
-        ):
-            return True
-        if any(
-            cadena == paquete or cadena.startswith(paquete + ".")
-            for paquete in unidad.packages
-        ):
-            return True
+        for paquete in unidad.packages:
+            if modulo == paquete or modulo.startswith(paquete + "."):
+                return True
     return False
 
 
-def _referencia_archivo(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
-    """True si la prueba referencia un archivo declarado (ruta o nombre)."""
+def _referencia_archivo_declarado(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
+    """True si la prueba referencia un archivo declarado (plantilla, ruta, vista)."""
+    declarados = {ruta for ruta in unidad.files if not _es_archivo_de_prueba(ruta)}
     for referencia in prueba.referencias_archivo:
-        if referencia in unidad.files:
+        if referencia in declarados:
             return True
-        if PurePosixPath(referencia).name in unidad.files:
+        if PurePosixPath(referencia).name in declarados:
             return True
     return False
 
@@ -613,49 +709,121 @@ def _modulo_es_del_proyecto(project_root: Path, modulo: str) -> bool:
     return (project_root / raiz).exists() or (project_root / "src" / raiz).exists()
 
 
+def _usa_settings_django(prueba: AnalisisPrueba) -> bool:
+    """True si la prueba usa la configuracion de Django."""
+    if "override_settings" in prueba.simbolos_llamados:
+        return True
+    for simbolo, modulo in prueba.importaciones:
+        if modulo == "django.conf" and simbolo == "settings":
+            return True
+    for cadena in prueba.atributos_usados:
+        if cadena.split(".")[0] == "settings":
+            return True
+    return False
+
+
+def _usa_harness_de_aplicacion(prueba: AnalisisPrueba) -> bool:
+    """True si la prueba conduce la aplicacion (cliente HTTP/CLI o settings)."""
+    for simbolo in prueba.simbolos_llamados:
+        if simbolo in _FABRICAS_INTEGRACION:
+            return True
+    for cadena in prueba.cadenas_llamadas | prueba.atributos_usados:
+        partes = cadena.split(".")
+        if partes[-1] in _METODOS_HTTP and partes[0] in _RAICES_CLIENTE:
+            return True
+    return _usa_settings_django(prueba)
+
+
+def _ancla_de_integracion(unidad: _UnidadDeclarada, archivo_dedicado: bool) -> bool:
+    """True si la RN se ancla en la aplicacion (archivo dedicado o de entrada)."""
+    if archivo_dedicado:
+        return True
+    if not unidad.functions and unidad.files:
+        return True
+    return any(_es_archivo_de_ancla(ruta) for ruta in unidad.files)
+
+
+def _toca_la_aplicacion(prueba: AnalisisPrueba, project_root: Path | None) -> bool:
+    """True si la prueba importa codigo del proyecto (o el stack de la app)."""
+    if project_root is None:
+        return False
+    for _simbolo, modulo in prueba.importaciones:
+        if modulo == "conftest":
+            return True
+        if modulo.split(".")[0] in _STACK_APLICACION:
+            return True
+        if _modulo_es_del_proyecto(project_root, modulo):
+            return True
+    return False
+
+
+def _es_test_de_integracion(
+    prueba: AnalisisPrueba,
+    unidad: _UnidadDeclarada,
+    project_root: Path | None,
+    archivo_dedicado: bool,
+) -> bool:
+    """True si la prueba es una integracion de la aplicacion."""
+    if not _usa_harness_de_aplicacion(prueba):
+        return False
+    if not _ancla_de_integracion(unidad, archivo_dedicado):
+        return False
+    return _toca_la_aplicacion(prueba, project_root)
+
+
+def _inspecciona_catalogo(prueba: AnalisisPrueba) -> bool:
+    """True si la prueba lee el catalogo explicito de reglas."""
+    for referencia in prueba.referencias_archivo:
+        if PurePosixPath(referencia).name == "rules.json":
+            return True
+    return False
+
+
+def _nombra_otras_rns(prueba: AnalisisPrueba, rn_id: str) -> bool:
+    """True si la funcion etiqueta otras RNs distintas de esta."""
+    return any(otra != rn_id for otra in prueba.rn_refs)
+
+
 def _tiene_vinculo(
     prueba: AnalisisPrueba,
     unidad: _UnidadDeclarada,
     rn_id: str,
     project_root: Path | None,
     archivo_dedicado: bool = False,
+    catalogo_registrada: bool = False,
 ) -> bool:
     """True si la prueba se vincula de forma demostrable con lo declarado.
 
-    La funcion acredita la RN si la menciona explicitamente o si usa un
-    simbolo o modulo declarado. Si la funcion nombra OTRAS RNs, solo puede
-    acreditar esta con simbolos distintivos de lo declarado.
+    Mencionar la RN (en la funcion o en el archivo) es un FILTRO DE ALCANCE:
+    dice que prueba corresponde a que regla, pero NUNCA prueba el vinculo por
+    si sola. El vinculo exige tocar la unidad declarada:
 
-    'archivo_dedicado' indica que el archivo de pruebas se dedication a esta
-    unica RN (su cabecera la nombra y no nombra otras): entonces sus
-    funciones acreditan la RN mientras no nombren otra RN distinta.
+    a) invocar o referenciar una funcion declarada;
+    b) referenciar un archivo declarado (plantilla, ruta, vista);
+    c) importar del modulo declarado; si ese modulo declara funciones
+       concretas, el simbolo importado debe ser una de ellas;
+    d) inspeccionar el catalogo explicito que declara la RN.
+
+    Aceptados esos vinculos, una funcion que etiqueta OTRAS RNs no puede
+    acreditar esta con reglas laxas. Si no etiqueta otras RNs, tambien
+    cuentan:
+
+    e) importar de un modulo del paquete declarado (patron Django);
+    f) ser una integracion de la aplicacion (cliente HTTP/CLI + ancla).
     """
-    if rn_id and rn_id in prueba.rn_refs:
+    if _invoca_funcion_declarada(prueba, unidad):
         return True
-
-    distintivo = _usa_simbolo_distintivo(prueba, unidad)
-    if prueba.rn_refs and not distintivo:
+    if _referencia_archivo_declarado(prueba, unidad):
+        return True
+    if _importa_modulo_declarado(prueba, unidad):
+        return True
+    if catalogo_registrada and _inspecciona_catalogo(prueba):
+        return True
+    if _es_test_de_integracion(prueba, unidad, project_root, archivo_dedicado):
+        return True
+    if _nombra_otras_rns(prueba, rn_id):
         return False
-    if distintivo:
-        return True
-
-    if _referencia_modulo(prueba, unidad):
-        return True
-    if _referencia_archivo(prueba, unidad):
-        return True
-    if archivo_dedicado:
-        return True
-
-    if not unidad.declara_archivos:
-        # La RN no declara archivos concretos: se exige una verificacion real
-        # sobre codigo importado del proyecto.
-        if project_root is None:
-            return False
-        return any(
-            _modulo_es_del_proyecto(project_root, modulo)
-            for _simbolo, modulo in prueba.importaciones
-        )
-    return False
+    return _importa_paquete_declarado(prueba, unidad)
 
 
 def _is_test_trivial(source: str, function_name: str) -> bool:
@@ -668,11 +836,35 @@ def _is_test_trivial(source: str, function_name: str) -> bool:
     return es_funcion_de_prueba_trivial(source, function_name)
 
 
+def _en_alcance(
+    prueba: AnalisisPrueba,
+    unidad: _UnidadDeclarada,
+    rn_id: str,
+    archivo_dedicado: bool,
+) -> bool:
+    """True si la prueba corresponde a esta RN (filtro de alcance).
+
+    Mencionar la RN, o que el archivo este dedicado a ella, es lo que hace
+    que una prueba sea la evidencia de esta RN. Mencionarla NO prueba el
+    vinculo: eso lo decide _tiene_vinculo.
+    """
+    if rn_id and rn_id in prueba.rn_refs:
+        return True
+    if archivo_dedicado:
+        return True
+    return (
+        _invoca_funcion_declarada(prueba, unidad)
+        or _importa_modulo_declarado(prueba, unidad)
+        or _referencia_archivo_declarado(prueba, unidad)
+    )
+
+
 def _evaluar_evidencia(
     project_root: Path | None,
     test_files: list[dict],
     declarations: list[dict] | None = None,
     rn_id: str = "",
+    catalogo_registrada: bool = False,
 ) -> tuple[bool, list[str]]:
     """Evalua si la evidencia de prueba alcanza para declarar FULL.
 
@@ -685,6 +877,7 @@ def _evaluar_evidencia(
     total = 0
     triviales = 0
     sin_vinculo = 0
+    fuera_de_alcance = 0
     validas = 0
     bloqueo = False
 
@@ -741,8 +934,19 @@ def _evaluar_evidencia(
                 triviales += 1
                 continue
             prueba = analisis.get(nombre)
-            if prueba is None or not _tiene_vinculo(
-                prueba, unidad, rn_id, project_root, archivo_dedicado
+            if prueba is None:
+                sin_vinculo += 1
+                continue
+            if not _en_alcance(prueba, unidad, rn_id, archivo_dedicado):
+                fuera_de_alcance += 1
+                continue
+            if not _tiene_vinculo(
+                prueba,
+                unidad,
+                rn_id,
+                project_root,
+                archivo_dedicado,
+                catalogo_registrada,
             ):
                 sin_vinculo += 1
                 continue
@@ -751,7 +955,13 @@ def _evaluar_evidencia(
     if total == 0:
         motivos.append("no hay funciones de prueba verificables")
     elif validas == 0:
-        if sin_vinculo and triviales:
+        if fuera_de_alcance:
+            motivos.append(
+                "ninguna prueba corresponde a la RN: "
+                f"{fuera_de_alcance} fuera de alcance, {triviales} trivial(es), "
+                f"{sin_vinculo} sin vinculo"
+            )
+        elif sin_vinculo and triviales:
             motivos.append(
                 "ninguna prueba verifica los simbolos o modulos declarados "
                 f"para la RN: {triviales} trivial(es), {sin_vinculo} sin vinculo"
@@ -802,7 +1012,11 @@ def _evaluar_estado(
 
     if has_declaration and has_tests:
         suficiente, motivos = _evaluar_evidencia(
-            project_root, test_files, declarations, rn_id
+            project_root,
+            test_files,
+            declarations,
+            rn_id,
+            catalogo_registrada,
         )
         if suficiente:
             return (
