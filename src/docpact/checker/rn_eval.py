@@ -48,6 +48,29 @@ semantica del lenguaje la fija. El evaluador las reconoce por regla general:
 Todas ellas siguen siendo TRIVIALES: la verdad es identica con los dos
 centinelas, asi que el assert no acredita la RN.
 
+IDENTIDAD SEMANTICA
+-------------------
+Dos llamadas con la MISMA funcion y los MISMOS argumentos deterministas
+comparten una clave canonica de llamada: representan la misma invocacion y,
+por lo tanto, el mismo valor. La clave se construye con el nombre resuelto
+de la funcion y los argumentos normalizados a constantes ('2 + 0' y '4 // 2'
+son el mismo 2). Si los argumentos no son deterministas, cada call-site tiene
+su propia clave para no confundir dos llamadas distintas.
+
+Con esa identidad:
+- Dos valores con la misma clave comparados entre si tienen verdad constante
+  ('==' , '<=', '>=', 'is' -> True; '!=', '<', '>', 'is not' -> False), asi que
+  el assert es TRIVIAL.
+- Un contenedor (lista, tupla, set, dict) cuyos elementos coinciden 1 a 1 por
+  valor constante o por misma clave de llamada tambien es TRIVIAL.
+- La pertenencia ('in' / 'not in') a una coleccion que contiene un miembro
+  estructuralmente identico al lado izquierdo es TRIVIAL.
+
+Los valores propagados por una asignacion conservan su clave: 'a = f(2)' y
+'b = f(2)' comparten la identidad de la llamada. Si la variable se reasigna o
+pasa por una rama o loop ambiguo, su valor se invalida y deja de ser
+comparable.
+
 CONTRATO:
 input:
   test: ast.AST — expresion del assert.
@@ -62,6 +85,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import operator
 from dataclasses import dataclass
 from typing import Any
 
@@ -107,15 +131,37 @@ class Cadena(Valor):
 
 
 @dataclass(frozen=True)
+class Ambiguo(Valor):
+    """Valor que puede ser una de varias identidades segun el camino tomado.
+
+    'claves' son las identidades posibles; 'sin-unir' indica que la variable
+    puede no estar definida. Un valor ambiguo nunca acredita por comparacion:
+    su verdad depende del camino ejecutado, no del valor de la unidad.
+    """
+
+    claves: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Opa(Valor):
     """Valor opaco: no se conoce su contenido.
 
     'existe' distingue un nombre (un objeto que existe y no es None) del
     resultado de una llamada (puede ser None).
+
+    'clave' es la identidad semantica del valor: dos llamadas con la misma
+    clave (misma funcion y mismos argumentos deterministas) son la MISMA
+    llamada y valen lo mismo. Sin clave, el valor no tiene identidad
+    comparable.
+
+    'llamada' marca el valor como resultado de una llamada: su contenido
+    depende de lo que la unidad devuelva.
     """
 
     existe: bool
     centinela: str = ""
+    clave: str = ""
+    llamada: bool = False
 
 
 @dataclass(frozen=True)
@@ -256,47 +302,150 @@ def _es_texto_no_vacio(valor: Valor) -> bool:
     )
 
 
-def _equivalencia_estructural(izq: ast.AST, der: ast.AST) -> bool:
-    """True si dos expresiones son estructuralmente equivalentes.
+# Operadores aritmeticos modelados (solo con argumentos constantes).
+_OPERADORES = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
 
-    Mismo texto AST (misma llamada con los mismos argumentos) o contenedores
-    cuyos elementos coinciden 1 a 1 en posicion o en clave.
+
+def _es_numero(valor: Valor) -> bool:
+    """True si el valor simbolico es una constante numerica."""
+    return (
+        isinstance(valor, Constante)
+        and isinstance(valor.valor, (int, float))
+        and not isinstance(valor.valor, bool)
+    )
+
+
+def _clave_de_constante(valor: Any) -> str:
+    """Clave canonica de un valor constante (para identidades de llamada)."""
+    if isinstance(valor, bool):
+        return f"b:{valor}"
+    if isinstance(valor, int):
+        return f"i:{valor}"
+    if isinstance(valor, float):
+        if valor.is_integer():
+            return f"i:{int(valor)}"
+        return f"f:{valor!r}"
+    if isinstance(valor, str):
+        return f"s:{valor!r}"
+    if valor is None:
+        return "n:None"
+    return f"o:{valor!r}"
+
+
+def _cadena_de_funcional(node: ast.AST) -> str:
+    """Nombre punteado de la funcion llamada ('app.validar')."""
+    partes: list[str] = []
+    actual = node
+    while isinstance(actual, ast.Attribute):
+        partes.append(actual.attr)
+        actual = actual.value
+    if isinstance(actual, ast.Name):
+        partes.append(actual.id)
+        return ".".join(reversed(partes))
+    return ""
+
+
+def _clave_de_llamada(
+    node: ast.Call,
+    env: dict[str, Valor],
+    centinela: str,
+) -> str:
+    """Identidad canonica de una llamada: funcion + argumentos deterministas.
+
+    Dos invocaciones con la misma funcion y los mismos argumentos constantes
+    comparten la clave (son la misma llamada). Con argumentos indeterminados,
+    cada call-site tiene su propia clave: no se confunden llamadas distintas.
     """
-    if isinstance(izq, (ast.List, ast.Tuple, ast.Set)) and isinstance(
-        der, (ast.List, ast.Tuple, ast.Set)
-    ):
-        if type(izq) is not type(der) or len(izq.elts) != len(der.elts):
-            return False
-        return all(
-            _equivalencia_estructural(a, b) for a, b in zip(izq.elts, der.elts)
-        )
-    if isinstance(izq, ast.Dict) and isinstance(der, ast.Dict):
-        if len(izq.keys) != len(der.keys):
-            return False
-        for clave_a, clave_b, valor_a, valor_b in zip(
-            izq.keys, der.keys, izq.values, der.values
-        ):
-            if clave_a is None or clave_b is None:
-                return False
-            if not _equivalencia_estructural(clave_a, clave_b):
-                return False
-            if not _equivalencia_estructural(valor_a, valor_b):
-                return False
-        return True
-    return ast.dump(izq) == ast.dump(der)
+    nombre = _cadena_de_funcional(node.func)
+    partes: list[str] = []
+    determinista = True
+    argumentos = list(node.args) + [kw.value for kw in node.keywords]
+    for argumento in argumentos:
+        valor = _evaluar(argumento, env, centinela)
+        if isinstance(valor, Constante) and valor.valor is not _DESCONOCIDO:
+            partes.append("c:" + _clave_de_constante(valor.valor))
+        else:
+            determinista = False
+            partes.append("?" + ast.dump(argumento))
+    if not determinista:
+        return f"call:{nombre}#{id(node)}"
+    return f"call:{nombre}({','.join(partes)})"
 
 
-def _resultado_reflexivo(op: ast.cmpop, nodo: ast.AST) -> bool | None:
-    """Verdad de una comparacion reflexiva estructural (None si no aplica)."""
-    if isinstance(op, (ast.Eq, ast.LtE, ast.GtE)):
+def _identidad(valor: Valor) -> str | None:
+    """Identidad canonica de un valor simbolico (None si no se conoce)."""
+    if isinstance(valor, Constante):
+        if valor.valor is _DESCONOCIDO:
+            return None
+        return "c:" + _clave_de_constante(valor.valor)
+    if isinstance(valor, Opa):
+        return valor.clave or None
+    return None
+
+
+def _mismo_valor(izq: Valor, der: Valor) -> bool:
+    """True si ambos valores tienen la misma identidad semantica."""
+    if izq is der:
         return True
-    if isinstance(op, ast.NotEq):
+    identidad_izq = _identidad(izq)
+    identidad_der = _identidad(der)
+    return (
+        identidad_izq is not None
+        and identidad_der is not None
+        and identidad_izq == identidad_der
+    )
+
+
+def _mismo_mapa(izq: Mapa, der: Mapa) -> bool:
+    """True si dos mapas coinciden clave y valor en la misma posicion."""
+    if len(izq.entradas) != len(der.entradas):
         return False
-    if isinstance(op, ast.Is):
-        # Un nombre es el mismo objeto; dos llamadas son objetos distintos.
-        return isinstance(nodo, (ast.Name, ast.Attribute))
-    if isinstance(op, ast.IsNot):
-        return not isinstance(nodo, (ast.Name, ast.Attribute))
+    for (clave_izq, valor_izq), (clave_der, valor_der) in zip(
+        izq.entradas, der.entradas
+    ):
+        if not _mismo_valor(clave_izq, clave_der):
+            return False
+        if not _mismo_valor(valor_izq, valor_der):
+            return False
+    return True
+
+
+def _resultado_de_identidad(op: ast.cmpop) -> bool | None:
+    """Verdad de comparar dos valores con la misma identidad semantica."""
+    if isinstance(op, (ast.Eq, ast.LtE, ast.GtE, ast.Is)):
+        return True
+    if isinstance(op, (ast.NotEq, ast.Lt, ast.Gt, ast.IsNot)):
+        return False
+    return None
+
+
+def _pertenencia(izq: Valor, der: Valor) -> bool | None:
+    """True si 'izq' esta en la coleccion 'der' (None si no se puede decidir)."""
+    if isinstance(der, Secuencia):
+        for elemento in der.elementos:
+            if _mismo_valor(izq, elemento):
+                return True
+        return None
+    if isinstance(der, Mapa):
+        for clave, _ in der.entradas:
+            if _mismo_valor(izq, clave):
+                return True
+        return None
+    if isinstance(der, Constante) and isinstance(
+        der.valor, (list, tuple, set, frozenset)
+    ):
+        for item in der.valor:
+            if _mismo_valor(izq, _constante(item)):
+                return True
+        return None
     return None
 
 
@@ -397,13 +546,23 @@ def _evaluar_llamada(
             return _indeterminado()
 
     # Llamada no modelada: su resultado es opaco (puede ser None).
-    return Opa(existe=False, centinela=centinela)
+    return Opa(
+        existe=False,
+        centinela=centinela,
+        clave=_clave_de_llamada(node, env, centinela),
+        llamada=True,
+    )
 
 
 def _comparar(izq: Valor, op: ast.cmpop, der: Valor) -> bool | None:
     """Compara dos valores simbolicos: None si no se puede decidir."""
     if isinstance(izq, Indeterminado) or isinstance(der, Indeterminado):
         return None
+    if isinstance(izq, Ambiguo) or isinstance(der, Ambiguo):
+        # Un valor ambiguo no depende del valor de la llamada: no acredita.
+        return not isinstance(
+            op, (ast.NotEq, ast.NotIn, ast.Lt, ast.Gt, ast.IsNot)
+        )
     if isinstance(izq, Cadena) or isinstance(der, Cadena):
         # Texto de contenido desconocido: la comparacion no se puede decidir.
         return None
@@ -444,6 +603,27 @@ def _comparar(izq: Valor, op: ast.cmpop, der: Valor) -> bool | None:
                 return bool(izq.valor >= der.valor)
         except TypeError:
             return None
+    if isinstance(op, (ast.In, ast.NotIn)):
+        pertenencia = _pertenencia(izq, der)
+        if pertenencia is None:
+            return None
+        return pertenencia if isinstance(op, ast.In) else not pertenencia
+    if _mismo_valor(izq, der):
+        # Misma identidad semantica: la verdad es constante.
+        return _resultado_de_identidad(op)
+    if isinstance(izq, Secuencia) and isinstance(der, Secuencia):
+        if len(izq.elementos) != len(der.elementos):
+            return None
+        if all(
+            _mismo_valor(uno, otro)
+            for uno, otro in zip(izq.elementos, der.elementos)
+        ):
+            return _resultado_de_identidad(op)
+        return None
+    if isinstance(izq, Mapa) and isinstance(der, Mapa):
+        if _mismo_mapa(izq, der):
+            return _resultado_de_identidad(op)
+        return None
     return None
 
 
@@ -482,30 +662,49 @@ def _evaluar(node: ast.AST, env: dict[str, Valor], centinela: str) -> Valor:
     if isinstance(node, ast.Name):
         if node.id in env:
             return env[node.id]
-        return Opa(existe=True, centinela=centinela)
+        # Un nombre no ligado sigue siendo el MISMO objeto en ambos lados.
+        return Opa(existe=True, centinela=centinela, clave=f"name:{node.id}")
     if isinstance(node, ast.Attribute):
         base = _evaluar(node.value, env, centinela)
         if isinstance(base, Opa) and base.existe:
             # Un atributo de un objeto existente: valor desconocido.
-            return Opa(existe=False, centinela=centinela)
+            return Opa(
+                existe=False,
+                centinela=centinela,
+                clave=f"attr:{ast.dump(node)}",
+            )
         return _indeterminado()
     if isinstance(node, ast.Call):
         return _evaluar_llamada(node, env, centinela)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+    if isinstance(node, ast.BinOp):
         izquierda = _evaluar(node.left, env, centinela)
         derecha = _evaluar(node.right, env, centinela)
-        if (
-            isinstance(izquierda, Constante)
-            and isinstance(izquierda.valor, str)
-            and isinstance(derecha, Constante)
-            and isinstance(derecha.valor, str)
-        ):
-            return _constante(izquierda.valor + derecha.valor)
-        if (_es_texto_no_vacio(izquierda) and _es_texto(derecha)) or (
-            _es_texto_no_vacio(derecha) and _es_texto(izquierda)
-        ):
-            # Un fragmento constante no vacio garantiza un texto no vacio.
-            return Cadena(puede_vacia=False)
+        if isinstance(node.op, ast.Add):
+            if (
+                isinstance(izquierda, Constante)
+                and isinstance(izquierda.valor, str)
+                and isinstance(derecha, Constante)
+                and isinstance(derecha.valor, str)
+            ):
+                return _constante(izquierda.valor + derecha.valor)
+            if (_es_texto_no_vacio(izquierda) and _es_texto(derecha)) or (
+                _es_texto_no_vacio(derecha) and _es_texto(izquierda)
+            ):
+                # Un fragmento constante no vacio garantiza un texto no vacio.
+                return Cadena(puede_vacia=False)
+        if _es_numero(izquierda) and _es_numero(derecha):
+            try:
+                return _constante(
+                    _OPERADORES[type(node.op)](izquierda.valor, derecha.valor)
+                )
+            except (
+                KeyError,
+                TypeError,
+                ValueError,
+                ZeroDivisionError,
+                OverflowError,
+            ):
+                return _indeterminado()
         return _indeterminado()
     if isinstance(node, ast.JoinedStr):
         fragmentos: list[str] = []
@@ -523,20 +722,12 @@ def _evaluar(node: ast.AST, env: dict[str, Valor], centinela: str) -> Valor:
         return Cadena(puede_vacia=True)
     if isinstance(node, ast.Compare):
         izquierda = _evaluar(node.left, env, centinela)
-        nodo_izquierdo = node.left
         for op, comparador in zip(node.ops, node.comparators):
-            if _equivalencia_estructural(nodo_izquierdo, comparador):
-                reflexivo = _resultado_reflexivo(op, nodo_izquierdo)
-                if reflexivo is not None:
-                    izquierda = _constante(reflexivo)
-                    nodo_izquierdo = comparador
-                    continue
             derecha = _evaluar(comparador, env, centinela)
             resultado = _comparar(izquierda, op, derecha)
             if resultado is None:
                 return _indeterminado()
             izquierda = _constante(resultado)
-            nodo_izquierdo = comparador
         return izquierda
     if isinstance(node, ast.BoolOp):
         es_or = isinstance(node.op, ast.Or)
@@ -614,6 +805,11 @@ def _evaluar(node: ast.AST, env: dict[str, Valor], centinela: str) -> Valor:
         env[node.target.id] = valor
         return valor
     return _indeterminado()
+
+
+def identidad_de(valor: Valor) -> str | None:
+    """Identidad canonica de un valor simbolico (None si no se conoce)."""
+    return _identidad(valor)
 
 
 def evaluar_expresion(

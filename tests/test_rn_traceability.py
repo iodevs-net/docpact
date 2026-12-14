@@ -1693,3 +1693,74 @@ class TestAliasDeModulo:
         )
         assert _estado(project) == "PARTIAL"
 
+
+# ─── DP10-v2 fix v6: identidad semantica de llamadas ────────────────────────
+
+
+class TestIdentidadDeLlamada:
+    """Dos llamadas con la misma identidad tienen verdad constante."""
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "a = validar(2)\nb = validar(2)\nassert a == b",
+            "resultado = validar(2)\nassert resultado == validar(2)",
+            "assert validar(2) == validar(2 + 0)",
+            "assert validar(2) == validar(4 // 2)",
+            "assert validar(2) in [validar(2)]",
+            "assert validar(2) in (validar(2),)",
+            "assert validar(2) in [validar(2), 1, 2]",
+            "assert validar(2) in {validar(2): 1}",
+        ],
+    )
+    def test_assert_con_identidad_de_llamada_es_partial(
+        self, project: Path, cuerpo: str
+    ) -> None:
+        """La verdad no depende del valor: el assert no acredita la RN."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "a = validar(2)\nb = validar(3)\nassert a == b",
+            "assert validar(2) == validar(3)",
+            "assert validar(2) in [validar(3)]",
+            "assert validar(2) in [4, 6]",
+            "resultado = validar(2)\nesperado = otra_funcion(2)\nassert resultado == esperado",
+        ],
+    )
+    def test_assert_que_depende_del_valor_es_full(
+        self, project: Path, cuerpo: str
+    ) -> None:
+        """La verdad depende del valor real: el assert si acredita."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "FULL"
+
+
+class TestShadowingDeAliasAModulo:
+    """Una definicion a nivel de modulo tapa al alias del modulo importado."""
+
+    def test_alias_shadowed_a_nivel_de_modulo_no_es_full(self, project: Path) -> None:
+        """'def x()' a nivel de modulo tapa a 'import app as x'."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app as x\n\n\n"
+            "def x():\n"
+            "    return None\n\n\n"
+            "def test_algo():\n"
+            "    assert x.validar(2) == 4\n",
+        )
+        assert _estado(project) == "PARTIAL"
+

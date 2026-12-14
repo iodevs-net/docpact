@@ -585,3 +585,48 @@ def test_assert_que_no_es_invariante_si_acredita(codigo: str):
     """La verdad depende del valor real de la llamada: el assert si acredita."""
     assert _evidencia(codigo) is True
 
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "a = validar(2)\nb = validar(2)\nassert a == b",
+        "resultado = validar(2)\nassert resultado == validar(2)",
+        "assert validar(2) == validar(2 + 0)",
+        "assert validar(2) == validar(4 // 2)",
+        "assert validar(2) in [validar(2)]",
+        "assert validar(2) in (validar(2),)",
+        "assert validar(2) in [validar(2), 1, 2]",
+        "assert validar(2) in {validar(2): 1}",
+    ],
+)
+def test_assert_con_identidad_de_llamada_no_acredita(codigo: str):
+    """La verdad depende solo de la identidad de la llamada: no acredita."""
+    assert _evidencia(codigo) is False
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "a = validar(2)\nb = validar(3)\nassert a == b",
+        "assert validar(2) == validar(3)",
+        "assert validar(2) in [validar(3)]",
+        "assert validar(2) in [4, 6]",
+        "resultado = validar(2)\nesperado = otra_funcion(2)\nassert resultado == esperado",
+    ],
+)
+def test_assert_que_depende_del_valor_si_acredita(codigo: str):
+    """La verdad depende del valor real de la llamada: el assert si acredita."""
+    assert _evidencia(codigo) is True
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "if condicion:\n    a = validar(2)\nassert a == validar(2)",
+        "for item in items:\n    a = validar(2)\nassert a == validar(2)",
+    ],
+)
+def test_valor_ambiguo_por_rama_o_loop_no_acredita(codigo: str):
+    """Un valor reasignado en una rama o loop es ambiguo: no acredita."""
+    assert _evidencia(codigo) is False
+

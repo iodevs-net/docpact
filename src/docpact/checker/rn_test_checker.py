@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from docpact.checker.rn_eval import (
+    Ambiguo,
     Opa,
     Valor,
     assert_depende_del_resultado,
     evaluar_expresion,
+    identidad_de,
 )
 from docpact.models.contrato import ErrorParser
 
@@ -213,6 +215,7 @@ class AnalisisPrueba:
     nombres_locales: frozenset[str] = frozenset()
     alias_originales: Mapping[str, str] = field(default_factory=dict)
     alias_modulos: Mapping[str, str] = field(default_factory=dict)
+    nombres_modulo: frozenset[str] = frozenset()
 
 
 # ── Utilidades AST ──────────────────────────────────────────────────────────
@@ -851,6 +854,50 @@ def _procesar_asignacion(
         _procesar_expresion(value, ctx)
 
 
+def _identidades_de(valor: Valor | None) -> frozenset[str] | None:
+    """Identidades posibles de un valor simbolico (None si no se conocen)."""
+    if valor is None:
+        return None
+    if isinstance(valor, Ambiguo):
+        return valor.claves
+    identidad = identidad_de(valor)
+    if identidad is None:
+        return None
+    return frozenset({identidad})
+
+
+def _fusionar_dos(
+    estado_a: dict[str, Valor], estado_b: dict[str, Valor]
+) -> dict[str, Valor]:
+    """Fusiona dos estados alternativos de los simbolos.
+
+    Un valor igual en ambos estados se conserva; si difiere, el nombre queda
+    AMBIGUO: puede valer cualquiera de las identidades posibles (o no estar
+    definido), asi que su verdad no depende del valor de la llamada.
+    """
+    fusion: dict[str, Valor] = {}
+    for nombre in set(estado_a) | set(estado_b):
+        valor_a = estado_a.get(nombre)
+        valor_b = estado_b.get(nombre)
+        ident_a = _identidades_de(valor_a)
+        ident_b = _identidades_de(valor_b)
+        if (
+            valor_a is not None
+            and valor_b is not None
+            and ident_a is not None
+            and ident_a == ident_b
+        ):
+            fusion[nombre] = valor_a
+            continue
+        claves: set[str] = set(ident_a or ()) | set(ident_b or ())
+        if valor_a is None or valor_b is None:
+            claves.add("sin-unir")
+        if not claves:
+            claves.add("sin-unir")
+        fusion[nombre] = Ambiguo(frozenset(claves))
+    return fusion
+
+
 def _procesar_if(stmt: ast.If, ctx: _Contexto) -> bool:
     """Procesa un if. Ignora ramas estaticamente muertas."""
     valor = _constante_booleana(stmt.test, ctx.const_locals)
@@ -858,8 +905,15 @@ def _procesar_if(stmt: ast.If, ctx: _Contexto) -> bool:
         return _procesar_bloque(stmt.orelse, ctx)
     if valor is True:
         return _procesar_bloque(stmt.body, ctx)
+    antes = dict(ctx.simbolos)
     cuerpo_termina = _procesar_bloque(stmt.body, ctx)
+    tras_cuerpo = dict(ctx.simbolos)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(antes)
     else_termina = _procesar_bloque(stmt.orelse, ctx)
+    tras_else = dict(ctx.simbolos)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(_fusionar_dos(tras_cuerpo, tras_else))
     return cuerpo_termina and else_termina
 
 
@@ -868,18 +922,38 @@ def _procesar_while(stmt: ast.While, ctx: _Contexto) -> bool:
     valor = _constante_booleana(stmt.test, ctx.const_locals)
     if valor is False:
         return _procesar_bloque(stmt.orelse, ctx)
+    antes = dict(ctx.simbolos)
     _procesar_bloque(stmt.body, ctx)
-    return _procesar_bloque(stmt.orelse, ctx)
+    tras_cuerpo = dict(ctx.simbolos)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(antes)
+    termina = _procesar_bloque(stmt.orelse, ctx)
+    tras_else = dict(ctx.simbolos)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(
+        _fusionar_dos(antes, _fusionar_dos(tras_cuerpo, tras_else))
+    )
+    return termina
 
 
 def _procesar_for(stmt: ast.For | ast.AsyncFor, ctx: _Contexto) -> bool:
     """Procesa un for. Ignora el cuerpo de un for estaticamente vacio."""
     if _es_iterable_vacio(stmt.iter, ctx.const_locals):
         return _procesar_bloque(stmt.orelse, ctx)
+    antes = dict(ctx.simbolos)
     for nombre in _nombres_objetivo(stmt.target):
         ctx.const_locals.discard(nombre)
     _procesar_bloque(stmt.body, ctx)
-    return _procesar_bloque(stmt.orelse, ctx)
+    tras_cuerpo = dict(ctx.simbolos)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(antes)
+    termina = _procesar_bloque(stmt.orelse, ctx)
+    tras_else = dict(ctx.simbolos)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(
+        _fusionar_dos(antes, _fusionar_dos(tras_cuerpo, tras_else))
+    )
+    return termina
 
 
 def _procesar_with(stmt: ast.With | ast.AsyncWith, ctx: _Contexto) -> bool:
@@ -912,8 +986,18 @@ def _procesar_try(stmt: ast.Try, ctx: _Contexto) -> bool:
         nombres_locales=ctx.nombres_locales,
     )
     cuerpo_termina = _procesar_bloque(stmt.body, hijo)
+    tras_cuerpo = dict(ctx.simbolos)
+    estados: list[dict[str, Valor]] = []
     for handler in stmt.handlers:
+        ctx.simbolos.clear()
+        ctx.simbolos.update(tras_cuerpo)
         _procesar_bloque(handler.body, hijo)
+        estados.append(dict(ctx.simbolos))
+    fusionado = tras_cuerpo
+    for estado in estados:
+        fusionado = _fusionar_dos(fusionado, estado)
+    ctx.simbolos.clear()
+    ctx.simbolos.update(fusionado)
     if stmt.finalbody:
         _procesar_bloque(stmt.finalbody, ctx)
     ctx.llamadas |= hijo.llamadas
@@ -1137,6 +1221,31 @@ def _alias_modulos(tree: ast.Module) -> dict[str, str]:
     return mapa
 
 
+def _nombres_de_modulo(tree: ast.Module) -> set[str]:
+    """Nombres definidos a nivel de modulo del archivo de prueba.
+
+    Una definicion a nivel de modulo (def, clase, asignacion) TAPA a un
+    import homonimo: el nombre ya no apunta al modulo importado. Un import
+    NO tapa: es justamente el que resuelve al modulo.
+    """
+    nombres: set[str] = set()
+    for nodo in tree.body:
+        if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            nombres.add(nodo.name)
+        elif isinstance(nodo, ast.Assign):
+            for target in nodo.targets:
+                nombres.update(_nombres_objetivo(target))
+        elif isinstance(nodo, ast.AnnAssign):
+            nombres.update(_nombres_objetivo(nodo.target))
+        elif isinstance(nodo, ast.If):
+            for sub in ast.walk(nodo):
+                if isinstance(
+                    sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    nombres.add(sub.name)
+    return nombres
+
+
 def _referencias_de_archivo(nodo: ast.AST) -> frozenset[str]:
     """Strings del test que parecen rutas o archivos del proyecto."""
     referencias: set[str] = set()
@@ -1220,6 +1329,7 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
     importaciones = _importaciones(tree)
     alias_originales = _alias_originales(tree)
     alias_modulos = _alias_modulos(tree)
+    nombres_modulo = _nombres_de_modulo(tree)
     helpers = _funciones_de_modulo(tree)
     cache_helpers: dict[str, _Contexto] = {}
     analisis: list[AnalisisPrueba] = []
@@ -1278,6 +1388,7 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
                 nombres_locales=frozenset(ctx.nombres_locales),
                 alias_originales=aliases,
                 alias_modulos=aliases_modulo,
+                nombres_modulo=frozenset(nombres_modulo),
             )
         )
     return analisis

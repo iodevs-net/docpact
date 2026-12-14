@@ -645,7 +645,7 @@ def _resuelve_a_unidad(
     sin alias) desde un modulo declarado. Los nombres definidos localmente
     (stub, parametro, asignacion) TAPAN al import: nunca cuentan.
     """
-    if simbolo in prueba.nombres_locales:
+    if simbolo in prueba.nombres_locales or simbolo in prueba.nombres_modulo:
         return False
     original = _simbolo_resuelto(prueba, simbolo)
     if modulo in unidad.modules:
@@ -671,8 +671,8 @@ def _invoca_funcion_declarada(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) 
         modulo, _, atributo = cadena.rpartition(".")
         if not modulo or not atributo:
             continue
-        if modulo in prueba.nombres_locales:
-            # Un local con el mismo nombre tapa al import: no cuenta.
+        if modulo in prueba.nombres_locales or modulo in prueba.nombres_modulo:
+            # Un local (de la funcion o del modulo) tapa al import: no cuenta.
             continue
         modulo_resuelto = prueba.alias_modulos.get(modulo, modulo)
         if modulo_resuelto not in unidad.modules:
