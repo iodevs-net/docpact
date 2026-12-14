@@ -1041,6 +1041,8 @@ def _procesar_sentencia(stmt: ast.stmt, ctx: _Contexto) -> bool:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         # No se desciende: una definicion anidada solo cuenta si se invoca.
         ctx.definiciones_locales[stmt.name] = stmt
+        # La definicion local tapa al import homonimo: es otra funcion.
+        ctx.simbolos.pop(stmt.name, None)
         return False
     if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
         ctx.terminador = type(stmt).__name__
@@ -1099,9 +1101,43 @@ def _nombres_locales_de(nodo: ast.AST) -> set[str]:
     return nombres
 
 
+def _simbolos_de_importaciones(
+    importaciones: Mapping[str, str],
+    alias_originales: Mapping[str, str],
+    alias_modulos: Mapping[str, str],
+) -> dict[str, Valor]:
+    """Valor simbolico de cada nombre importado, para canonizar las llamadas.
+
+    Un modulo importado se representa como 'mod:<modulo>' y un simbolo
+    importado como 'mod:<modulo>.<simbolo>'. Asi 'validar' (importado de
+    'app') y 'app.validar' comparten la misma clave de llamada.
+    """
+    simbolos: dict[str, Valor] = {}
+    for alias, modulo in importaciones.items():
+        if alias in alias_modulos:
+            simbolos[alias] = Opa(existe=True, clave=f"mod:{alias_modulos[alias]}")
+            continue
+        original = alias_originales.get(alias, alias)
+        simbolos[alias] = Opa(existe=True, clave=f"mod:{modulo}.{original}")
+    return simbolos
+
+
+def simbolos_de_importaciones(tree: ast.Module) -> dict[str, Valor]:
+    """Valor simbolico de cada nombre importado por el modulo de prueba.
+
+    Permite canonizar las llamadas en cualquier consumidor del motor: sin
+    esto, 'validar' (importado) y 'app.validar' (ruta punteada) serían dos
+    funciones distintas y su igualdad no se detectaría.
+    """
+    return _simbolos_de_importaciones(
+        _importaciones(tree), _alias_originales(tree), _alias_modulos(tree)
+    )
+
+
 def _analizar_funcion(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
     class_node: ast.ClassDef | None = None,
+    simbolos_importados: dict[str, Valor] | None = None,
 ) -> _Contexto:
     """Analiza el cuerpo alcanzable de una funcion de prueba."""
     ctx = _Contexto()
@@ -1109,8 +1145,10 @@ def _analizar_funcion(
         ctx.terminador = "omitida"
         return ctx
     ctx.nombres_locales = _nombres_locales_de(func_node)
+    ctx.simbolos = dict(simbolos_importados or {})
     # Los parametros son valores desconocidos: pueden ser None.
-    ctx.simbolos = {nombre: Opa(existe=False) for nombre in _argumentos_de(func_node)}
+    for nombre in _argumentos_de(func_node):
+        ctx.simbolos[nombre] = Opa(existe=False)
     _procesar_bloque(func_node.body, ctx)
     return ctx
 
@@ -1121,6 +1159,7 @@ def _analizar_funcion(
 def tiene_verificacion_real(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
     class_node: ast.ClassDef | None = None,
+    simbolos_importados: dict[str, Valor] | None = None,
 ) -> bool:
     """True si la funcion de prueba verifica algo real (no es placebo).
 
@@ -1128,8 +1167,12 @@ def tiene_verificacion_real(
     ignoran ramas estaticamente muertas, codigo inalcanzable tras un
     terminador, definiciones anidadas no invocadas y aserciones tragadas
     por un except.
+
+    `simbolos_importados` son los valores simbolicos de los nombres
+    importados por el modulo de prueba. Sin ellos, dos rutas textuales de
+    la misma funcion ('validar' y 'app.validar') se creerian distintas.
     """
-    return _analizar_funcion(func_node, class_node).evidencia
+    return _analizar_funcion(func_node, class_node, simbolos_importados).evidencia
 
 
 def _funciones_de_prueba(
@@ -1157,9 +1200,10 @@ def es_funcion_de_prueba_trivial(source: str, function_name: str) -> bool:
         tree = ast.parse(source)
     except SyntaxError:
         return True
+    simbolos_importados = simbolos_de_importaciones(tree)
     for nodo, clase in _funciones_de_prueba(tree):
         if nodo.name == function_name:
-            return not tiene_verificacion_real(nodo, clase)
+            return not tiene_verificacion_real(nodo, clase, simbolos_importados)
     return True
 
 
@@ -1333,9 +1377,10 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
     helpers = _funciones_de_modulo(tree)
     cache_helpers: dict[str, _Contexto] = {}
     analisis: list[AnalisisPrueba] = []
+    simbolos_importados = simbolos_de_importaciones(tree)
 
     for nodo, clase in _funciones_de_prueba(tree):
-        ctx = _analizar_funcion(nodo, clase)
+        ctx = _analizar_funcion(nodo, clase, simbolos_importados)
         segmento = ast.get_source_segment(source, nodo) or ""
         rn_refs = frozenset(_RN_REFERENCE_PATTERN.findall(segmento))
         llamadas, cadenas, helpers_alcanzados = _fusionar_helpers(

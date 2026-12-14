@@ -630,3 +630,101 @@ def test_valor_ambiguo_por_rama_o_loop_no_acredita(codigo: str):
     """Un valor reasignado en una rama o loop es ambiguo: no acredita."""
     assert _evidencia(codigo) is False
 
+
+# ─── DP10-v2 fix v7: comparaciones encadenadas y canonizacion del callee ───
+
+
+def _evidencia_de_modulo(source: str) -> bool:
+    """Evidencia real de un archivo de prueba, con sus imports canonizados."""
+    analisis = analizar_archivo_de_pruebas(source)
+    return any(caso.tiene_evidencia_real for caso in analisis)
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert validar(2) == validar(2) == validar(2)",
+        "assert validar(2) == 4 == 5",
+    ],
+)
+def test_cadena_de_comparaciones_invariante_no_acredita(codigo: str):
+    """'a == b == c' es '(a == b) and (b == c)': si la cadena entera es
+    invariante, el assert no acredita nada."""
+    assert _evidencia(codigo) is False
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert validar(2) == validar(2) == 4",
+        "assert 0 <= validar(2) <= 10",
+    ],
+)
+def test_cadena_de_comparaciones_discriminante_si_acredita(codigo: str):
+    """La verdad de la cadena depende del valor real de la llamada."""
+    assert _evidencia(codigo) is True
+
+
+def test_cadena_de_tres_llamadas_depende_del_valor_si_acredita():
+    """La segunda comparacion de la cadena depende del valor retornado."""
+    assert _evidencia("assert validar(2) == validar(2) == validar(3)") is True
+
+
+def test_misma_funcion_por_import_y_ruta_punteada_no_acredita():
+    """'validar' importado y 'app.validar' son la MISMA funcion."""
+    assert (
+        _evidencia_de_modulo(
+            "import app\n"
+            "from app import validar\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert validar(2) == app.validar(2)\n"
+        )
+        is False
+    )
+
+
+def test_misma_funcion_por_alias_de_modulo_no_acredita():
+    """'import app as a' + 'from app import validar': misma funcion."""
+    assert (
+        _evidencia_de_modulo(
+            "import app as a\n"
+            "from app import validar\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert validar(2) == a.validar(2)\n"
+        )
+        is False
+    )
+
+
+def test_funciones_distintas_si_acreditan():
+    """'app.validar' y 'otro.validar' son funciones distintas."""
+    assert (
+        _evidencia_de_modulo(
+            "import app\n"
+            "import otro\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert app.validar(2) == otro.validar(2)\n"
+        )
+        is True
+    )
+
+
+def test_definicion_local_que_tapa_al_import_no_se_canoniza():
+    """Una definicion local homonima es otra funcion: no se canoniza."""
+    assert (
+        _evidencia_de_modulo(
+            "import app\n"
+            "from app import validar\n"
+            "\n"
+            "def test_algo():\n"
+            "    def validar(valor):\n"
+            "        return valor * 3\n"
+            "\n"
+            "    assert validar(2) == app.validar(2)\n"
+        )
+        is True
+    )
+

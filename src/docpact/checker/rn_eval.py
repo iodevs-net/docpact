@@ -353,6 +353,24 @@ def _cadena_de_funcional(node: ast.AST) -> str:
     return ""
 
 
+def _nombre_canonico_de_callee(node: ast.AST, env: dict[str, Valor]) -> str:
+    """Nombre canonico de la funcion llamada, con las importaciones resueltas.
+
+    'validar' importado de 'app' y 'app.validar' son la MISMA funcion: su
+    clave de llamada debe coincidir. Un nombre local que tapa al import no se
+    canoniza, porque es otra funcion.
+    """
+    if isinstance(node, ast.Name):
+        valor = env.get(node.id)
+        if isinstance(valor, Opa) and valor.clave.startswith("mod:"):
+            return valor.clave
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _nombre_canonico_de_callee(node.value, env)
+        return f"{base}.{node.attr}"
+    return _cadena_de_funcional(node)
+
+
 def _clave_de_llamada(
     node: ast.Call,
     env: dict[str, Valor],
@@ -364,7 +382,7 @@ def _clave_de_llamada(
     comparten la clave (son la misma llamada). Con argumentos indeterminados,
     cada call-site tiene su propia clave: no se confunden llamadas distintas.
     """
-    nombre = _cadena_de_funcional(node.func)
+    nombre = _nombre_canonico_de_callee(node.func, env)
     partes: list[str] = []
     determinista = True
     argumentos = list(node.args) + [kw.value for kw in node.keywords]
@@ -721,14 +739,23 @@ def _evaluar(node: ast.AST, env: dict[str, Valor], centinela: str) -> Valor:
             return Cadena(puede_vacia=False)
         return Cadena(puede_vacia=True)
     if isinstance(node, ast.Compare):
+        # Cadena de comparaciones: Python evalua 'a == b == c' como
+        # '(a == b) and (b == c)'. Cada paso compara contra el operando
+        # anterior, no contra el resultado booleano del paso anterior.
         izquierda = _evaluar(node.left, env, centinela)
+        hubo_indeterminado = False
         for op, comparador in zip(node.ops, node.comparators):
             derecha = _evaluar(comparador, env, centinela)
             resultado = _comparar(izquierda, op, derecha)
+            if resultado is False:
+                # Una cadena con algun False es False en Python.
+                return _constante(False)
             if resultado is None:
-                return _indeterminado()
-            izquierda = _constante(resultado)
-        return izquierda
+                hubo_indeterminado = True
+            izquierda = derecha
+        if hubo_indeterminado:
+            return _indeterminado()
+        return _constante(True)
     if isinstance(node, ast.BoolOp):
         es_or = isinstance(node.op, ast.Or)
         for valor in node.values:

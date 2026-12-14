@@ -1764,3 +1764,117 @@ class TestShadowingDeAliasAModulo:
         )
         assert _estado(project) == "PARTIAL"
 
+
+# ─── DP10-v2 fix v7: comparaciones encadenadas y canonizacion del callee ───
+
+
+class TestCadenaDeComparaciones:
+    """'a == b == c' se evalua como '(a == b) and (b == c)'."""
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "assert validar(2) == validar(2) == validar(2)",
+            "assert validar(2) == 4 == 5",
+        ],
+    )
+    def test_cadena_invariante_es_partial(self, project: Path, cuerpo: str) -> None:
+        """Cadena cuya verdad no depende del valor: la RN queda PARTIAL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "assert validar(2) == validar(2) == 4",
+            "assert 0 <= validar(2) <= 10",
+        ],
+    )
+    def test_cadena_discriminante_es_full(self, project: Path, cuerpo: str) -> None:
+        """Cadena cuya verdad depende del valor: la RN queda FULL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_cadena_de_tres_llamadas_es_full(self, project: Path) -> None:
+        """La segunda comparacion de la cadena depende del valor retornado."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n"
+            "    assert validar(2) == validar(2) == validar(3)\n",
+        )
+        assert _estado(project) == "FULL"
+
+
+class TestCanonizacionDelCallee:
+    """El callee se canoniza con los imports resueltos del archivo de prueba."""
+
+    def test_misma_funcion_por_import_y_ruta_punteada_es_partial(
+        self, project: Path
+    ) -> None:
+        """'validar' importado y 'app.validar' son la misma funcion."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app\n"
+            "from app import validar\n\n\n"
+            "def test_algo():\n"
+            "    assert validar(2) == app.validar(2)\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_misma_funcion_por_alias_de_modulo_es_partial(self, project: Path) -> None:
+        """'import app as a' + 'from app import validar': misma funcion."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app as a\n"
+            "from app import validar\n\n\n"
+            "def test_algo():\n"
+            "    assert validar(2) == a.validar(2)\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_funciones_distintas_siguen_dando_full(self, project: Path) -> None:
+        """'app.validar' y 'otro.validar' son funciones distintas: FULL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "src" / "otro.py",
+            "def validar(valor):\n    return valor\n",
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app\n"
+            "import otro\n\n\n"
+            "def test_algo():\n"
+            "    assert app.validar(2) == otro.validar(2)\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_definicion_local_que_tapa_al_import_no_se_canoniza(
+        self, project: Path
+    ) -> None:
+        """Una definicion local homonima es otra funcion: no se canoniza."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app\n"
+            "from app import validar\n\n\n"
+            "def test_algo():\n"
+            "    def validar(valor):\n"
+            "        return valor * 3\n\n"
+            "    assert validar(2) == app.validar(2)\n",
+        )
+        assert _estado(project) == "FULL"
+

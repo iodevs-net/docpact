@@ -41,6 +41,7 @@ from docpact.checker.rn_test_checker import (
     AnalisisPrueba,
     analizar_archivo_de_pruebas,
     es_funcion_de_prueba_trivial,
+    simbolos_de_importaciones,
     tiene_verificacion_real,
 )
 from docpact.checker.rn_vinculo import (
@@ -1017,6 +1018,9 @@ def _evaluar_evidencia(
             motivos.append(f"el archivo de prueba no se puede parsear: {rel}")
             continue
 
+        # Los nombres importados por el archivo se canonizan para que
+        # 'validar' y 'app.validar' sean la misma funcion.
+        simbolos_importados = simbolos_de_importaciones(arbol)
         analisis = {
             prueba.nombre: prueba for prueba in analizar_archivo_de_pruebas(source)
         }
@@ -1031,7 +1035,7 @@ def _evaluar_evidencia(
                 triviales += 1
                 continue
             nodo, clase = entrada
-            if not tiene_verificacion_real(nodo, clase):
+            if not tiene_verificacion_real(nodo, clase, simbolos_importados):
                 triviales += 1
                 continue
             prueba = analisis.get(nombre)
