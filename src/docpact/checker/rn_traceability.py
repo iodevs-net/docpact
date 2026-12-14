@@ -35,6 +35,7 @@ from docpact.checker.rn_registry import (
     descripcion_catalogo,
     tokens_rn_id,
 )
+from docpact.checker.rn_test_checker import _es_assert_trivial
 
 # Directorios que nunca se escanean (ruido, dependencias, artefactos).
 _EXCLUDE_DIRS = frozenset(
@@ -147,7 +148,7 @@ def _load_toml_registered_rns(project_root: Path) -> dict[str, dict]:
     try:
         with open(toml_path, "rb") as f:
             data = tomllib.load(f)
-    except Exception:
+    except (OSError, ValueError):  # TOMLDecodeError hereda de ValueError
         return {}
 
     docpact_cfg = data.get("docpact", {})
@@ -272,14 +273,17 @@ def _scan_test_files(
 
     # test_file declarado en el catalogo explicito (puede no existir en disco:
     # esa ausencia es evidencia insuficiente, no cobertura).
-    for entry in catalogo.values():
+    catalogo_por_test_file: dict[str, list[str]] = {}
+    for rn_id, entry in catalogo.items():
         test_file = str(entry.get("test_file") or "")
         if not test_file:
             continue
-        path = _resolver_ruta(project_root, test_file)
-        if path is None:
+        declared = _resolver_ruta(project_root, test_file)
+        if declared is None:
             continue
-        candidatos.setdefault(_ruta_relativa(project_root, path), path)
+        key = _ruta_relativa(project_root, declared)
+        catalogo_por_test_file.setdefault(key, []).append(rn_id)
+        candidatos.setdefault(key, declared)
 
     for rel, path in sorted(candidatos.items()):
         existe = path.is_file()
@@ -288,17 +292,10 @@ def _scan_test_files(
         funciones = _extract_test_functions(source) if legible else []
 
         rn_ids: set[str] = set()
+        refs_inline = set(_RN_REFERENCE_PATTERN.findall(source or ""))
 
         # (a) catalogo explicito: test_file declarado para esa RN
-        for rn_id, entry in catalogo.items():
-            declared = str(entry.get("test_file") or "")
-            if not declared:
-                continue
-            declared_path = _resolver_ruta(project_root, declared)
-            if declared_path is None:
-                continue
-            if _ruta_relativa(project_root, declared_path) == rel:
-                rn_ids.add(rn_id)
+        rn_ids.update(catalogo_por_test_file.get(rel, []))
 
         # (b) nombre del archivo: es una PISTA, no una autoridad
         match = _TEST_FILE_PATTERN.match(Path(rel).name)
@@ -308,11 +305,18 @@ def _scan_test_files(
             if resuelta:
                 rn_ids.add(resuelta)
             elif not catalogo:
-                # Sin catalogo se conserva el comportamiento historico.
-                rn_ids.add(f"RN-{hint}")
+                # Sin catalogo la pista se usa solo si el archivo no contiene
+                # ya un ID canonico equivalente (mismos tokens): evita claves
+                # espurias como 'RN-bit_001' junto a 'RN-BIT-001'.
+                tokens_pista = tokens_rn_id(hint)
+                equivalente = any(
+                    tokens_rn_id(ref) == tokens_pista for ref in refs_inline
+                )
+                if not equivalente:
+                    rn_ids.add(f"RN-{hint}")
 
         # (c) referencias canonicas dentro del propio archivo
-        for ref in _RN_REFERENCE_PATTERN.findall(source or ""):
+        for ref in refs_inline:
             if catalogo:
                 # Con catalogo, solo cuentan los IDs declarados en el.
                 if ref in catalogo:
@@ -448,14 +452,60 @@ def _extract_test_functions(source: str) -> list[str]:
 
     functions = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test_"):
-                functions.append(node.name)
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
+            functions.append(node.name)
     return functions
 
 
+def _nombre_de_llamada(call: ast.Call) -> str:
+    """Nombre de la funcion llamada (Attribute.attr o Name.id)."""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _tiene_verificacion_real(node: ast.AST) -> bool:
+    """True si la funcion contiene una verificacion que realmente prueba algo.
+
+    Cubre:
+    - asserts no triviales (reutiliza _es_assert_trivial de rn_test_checker)
+    - pytest.raises / pytest.warns
+    - self.assert* (unittest)
+    """
+    for assert_node in ast.walk(node):
+        if isinstance(assert_node, ast.Assert) and not _es_assert_trivial(
+            assert_node
+        ):
+            return True
+
+    for call in ast.walk(node):
+        if not isinstance(call, ast.Call):
+            continue
+        nombre = _nombre_de_llamada(call)
+        if nombre in ("raises", "warns"):
+            return True
+        if nombre.startswith("assert") and nombre != "assert":
+            return True
+
+    return False
+
+
 def _is_test_trivial(source: str, function_name: str) -> bool:
-    """Check if a test function is trivial (assert True, empty, etc.)."""
+    """Check if a test function is trivial (assert True, empty, etc.).
+
+    Una prueba es trivial si:
+    (a) tiene cuerpo vacio, solo docstring o solo 'pass';
+    (b) no contiene ninguna verificacion real (ni assert, ni pytest.raises,
+        ni self.assert*);
+    (c) sus asserts son todos triviales (assert True, assert 1, ...).
+
+    El setup previo no la salva: 'x = 1; assert True' sigue siendo trivial.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -482,18 +532,10 @@ def _is_test_trivial(source: str, function_name: str) -> bool:
         if not remaining:
             return True
 
-        if len(remaining) == 1:
-            stmt = remaining[0]
-            if isinstance(stmt, ast.Pass):
-                return True
-            if isinstance(stmt, ast.Assert):
-                val = stmt.test
-                if isinstance(val, ast.Constant):
-                    return val.value is True or val.value == 1
-                if isinstance(val, ast.Name) and val.id in ("True", "1"):
-                    return True
+        if all(isinstance(stmt, ast.Pass) for stmt in remaining):
+            return True
 
-        return False
+        return not _tiene_verificacion_real(node)
 
     return True
 
@@ -504,14 +546,18 @@ def _evaluar_evidencia(
 ) -> tuple[bool, list[str]]:
     """Evalua si la evidencia de prueba alcanza para declarar FULL.
 
-    Devuelve (suficiente, motivos). Evidencia insuficiente:
-    - ruta no resoluble
-    - archivo inexistente o ilegible
-    - archivo sin funciones test_*
-    - todas las funciones de prueba son triviales
+    Semantica:
+    - Un archivo ausente, ilegible o sin funciones test_* BLOQUEA FULL.
+    - Las pruebas triviales no bloquean por si solas: solo si TODAS las
+      funciones de prueba de la RN son triviales el resultado es PARTIAL.
+      Una prueba trivial junto a otra real no impide FULL.
+    - Una funcion con verificacion real (assert no trivial, pytest.raises,
+      self.assert*) cuenta como evidencia solida.
     """
     motivos: list[str] = []
     suficiente = True
+    funciones_totales = 0
+    triviales = 0
 
     for tf in test_files:
         rel = str(tf.get("file", ""))
@@ -541,11 +587,72 @@ def _evaluar_evidencia(
             motivos.append(f"el archivo de prueba no es legible: {rel} ({error})")
             continue
 
-        if all(_is_test_trivial(source, fn) for fn in funciones):
-            suficiente = False
-            motivos.append(f"las pruebas de '{rel}' son triviales")
+        for fn in funciones:
+            funciones_totales += 1
+            if _is_test_trivial(source, fn):
+                triviales += 1
+
+    if funciones_totales == 0:
+        suficiente = False
+        motivos.append("no hay funciones de prueba verificables")
+    elif triviales == funciones_totales:
+        suficiente = False
+        motivos.append("todas las pruebas de la RN son triviales")
 
     return suficiente, motivos
+
+
+def _evaluar_estado(
+    rn_id: str,
+    declarations: list[dict],
+    test_files: list[dict],
+    toml_registered: bool,
+    catalogo_registrada: bool,
+    project_root: Path | None,
+) -> tuple[CoverageStatus, str]:
+    """Determina el estado de cobertura y su motivo en una sola evaluacion.
+
+    FULL solo si hay declaracion Y evidencia de prueba suficiente (archivo
+    legible con funciones test_* y al menos una verificacion real).
+    """
+    has_declaration = bool(declarations)
+    has_tests = bool(test_files)
+
+    if has_declaration and has_tests:
+        suficiente, motivos = _evaluar_evidencia(project_root, test_files)
+        if suficiente:
+            return (
+                CoverageStatus.FULL,
+                (
+                    "declarada y con pruebas reales (trazabilidad, "
+                    "no aprobacion funcional)"
+                ),
+            )
+        return (
+            CoverageStatus.PARTIAL,
+            "; ".join(motivos) or "evidencia de prueba incompleta",
+        )
+
+    if has_declaration:
+        return CoverageStatus.DECLARED_ONLY, "declarada pero sin pruebas asociadas"
+
+    if has_tests:
+        return (
+            CoverageStatus.TEST_ONLY,
+            "con pruebas pero sin declaracion en un CONTRATO",
+        )
+
+    if catalogo_registrada:
+        return (
+            CoverageStatus.ORPHAN,
+            "declarada en el catalogo pero sin implementacion ni prueba detectada",
+        )
+    if toml_registered:
+        return (
+            CoverageStatus.ORPHAN,
+            "registrada en docpact.toml pero sin declaracion ni pruebas",
+        )
+    return CoverageStatus.ORPHAN, "sin declaracion, pruebas ni registro"
 
 
 def _determine_status(
@@ -558,56 +665,19 @@ def _determine_status(
     """Determine the coverage status of an RN.
 
     FULL solo si hay declaracion Y evidencia de prueba suficiente (archivo
-    legible con funciones test_* no triviales). En cualquier otro caso con
-    declaracion y pruebas, el estado es PARTIAL.
+    legible con funciones test_* y al menos una verificacion real). En
+    cualquier otro caso con declaracion y pruebas, el estado es PARTIAL.
     """
-    has_declaration = bool(declarations)
-    has_tests = bool(test_files)
+    status, _reason = _evaluar_estado(
+        rn_id,
+        declarations,
+        test_files,
+        toml_registered,
+        False,
+        project_root,
+    )
+    return status
 
-    if has_declaration and has_tests:
-        suficiente, _motivos = _evaluar_evidencia(project_root, test_files)
-        return CoverageStatus.FULL if suficiente else CoverageStatus.PARTIAL
-
-    if has_declaration and not has_tests:
-        return CoverageStatus.DECLARED_ONLY
-
-    if not has_declaration and has_tests:
-        return CoverageStatus.TEST_ONLY
-
-    # Not in declarations, not in tests
-    if toml_registered:
-        return CoverageStatus.ORPHAN
-
-    # This shouldn't happen for RNs that reach us, but be defensive
-    return CoverageStatus.ORPHAN
-
-
-def _explicar_status(
-    rn_id: str,
-    declarations: list[dict],
-    test_files: list[dict],
-    toml_registered: bool,
-    catalogo_registrada: bool,
-    project_root: Path | None,
-    status: CoverageStatus,
-) -> str:
-    """Explica en una frase por que la RN quedo en ese estado."""
-    if status == CoverageStatus.FULL:
-        return "declarada y con pruebas reales (trazabilidad, no aprobacion funcional)"
-    if status == CoverageStatus.PARTIAL:
-        _suficiente, motivos = _evaluar_evidencia(project_root, test_files)
-        if motivos:
-            return "; ".join(motivos)
-        return "evidencia de prueba incompleta"
-    if status == CoverageStatus.DECLARED_ONLY:
-        return "declarada pero sin pruebas asociadas"
-    if status == CoverageStatus.TEST_ONLY:
-        return "con pruebas pero sin declaracion en un CONTRATO"
-    if catalogo_registrada:
-        return "declarada en el catalogo pero sin implementacion ni prueba detectada"
-    if toml_registered:
-        return "registrada en docpact.toml pero sin declaracion ni pruebas"
-    return "sin declaracion, pruebas ni registro"
 
 
 def build_traceability(project_root: Path) -> dict[str, dict]:
@@ -667,17 +737,13 @@ def build_traceability(project_root: Path) -> dict[str, dict]:
         toml_registered = rn_id in toml_rns
         catalog_registered = rn_id in catalogo
 
-        status = _determine_status(
-            rn_id, declarations, test_files, toml_registered, root
-        )
-        reason = _explicar_status(
+        status, reason = _evaluar_estado(
             rn_id,
             declarations,
             test_files,
             toml_registered,
             catalog_registered,
             root,
-            status,
         )
 
         matrix[rn_id] = {

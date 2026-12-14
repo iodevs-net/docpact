@@ -19,7 +19,11 @@ Los patrones se cargan desde (en este orden):
   1. docpact.toml [docpact.rn_patterns_file] (JSON, ruta relativa al proyecto)
   2. docpact.toml [docpact.rn_patrones] (patrones en linea)
   3. .docpact/rn_patterns.json (proyecto)
-  4. Patrones embebidos (fallback, solo si el proyecto no declara otro catálogo)
+  4. Patrones embebidos (fallback público para proyectos sin configuración)
+
+Si el proyecto declara un catálogo explícito de reglas
+(.agents/registry/rules.json), los patrones embebidos de otro proyecto NO se
+aplican: no se inventan verificaciones sobre reglas ajenas.
 
 Todo se resuelve contra el project_root recibido: nunca contra Path.cwd().
 
@@ -32,7 +36,7 @@ import json
 import logging
 from pathlib import Path
 
-from docpact.checker.rn_registry import cargar_catalogo
+from docpact.checker.rn_registry import cargar_catalogo, catalogo_existe
 
 logger = logging.getLogger("docpact.verifier")
 
@@ -68,14 +72,6 @@ RN_PATTERNS: dict[str, dict] = {
     },
 }
 
-# Cache de patrones por raíz de proyecto (nunca compartido entre proyectos).
-_PATTERN_CACHE: dict[str, dict] = {}
-
-
-def _clear_pattern_cache() -> None:
-    """Limpia la cache de patrones (usado por tests)."""
-    _PATTERN_CACHE.clear()
-
 
 # ── Carga de configuración del proyecto ─────────────────────────────────────
 
@@ -95,7 +91,7 @@ def _leer_toml(project_root: Path) -> dict:
     try:
         with open(toml_path, "rb") as f:
             return tomllib.load(f)
-    except Exception as exc:  # pragma: no cover - config defensiva
+    except (OSError, ValueError) as exc:  # TOMLDecodeError hereda de ValueError
         logger.warning("No se pudo leer %s: %s", toml_path, exc)
         return {}
 
@@ -134,116 +130,77 @@ def _es_patron(spec: object) -> bool:
     )
 
 
-def _load_patterns(project_root: Path | None = None) -> dict[str, dict]:
-    """Carga patrones RN del proyecto.
+def _cargar_patrones(project_root: Path | None = None) -> tuple[dict[str, dict], str]:
+    """Carga los patrones RN del proyecto y la fuente de la que salieron.
 
-    Prioridad:
-    1. docpact.toml [docpact.rn_patterns_file] (JSON)
-    2. docpact.toml [docpact.rn_patrones] (patrones en linea)
-    3. .docpact/rn_patterns.json (proyecto)
-    4. Patrones embebidos (fallback)
+    Devuelve (patrones, fuente) donde fuente es:
+      'docpact.toml' | '.docpact/rn_patterns.json' | 'embebido' | ''
 
-    El fallback embebido solo aplica si el proyecto no declara un catálogo
-    explícito que contradiga esas RNs: en un proyecto con catálogo propio, un
-    patrón heredado de otro proyecto es un falso positivo.
+    '' significa que el proyecto declara su propio inventario de reglas
+    (catálogo explícito) y por lo tanto no se heredan los patrones embebidos
+    de otro proyecto.
     """
     if project_root is None:
-        return dict(RN_PATTERNS)
+        return dict(RN_PATTERNS), "embebido"
 
     root = Path(project_root)
-    patterns: dict[str, dict] = {}
-
     toml_data = _leer_toml(root)
     docpact_cfg = toml_data.get("docpact", {}) if isinstance(toml_data, dict) else {}
+    if not isinstance(docpact_cfg, dict):
+        docpact_cfg = {}
 
     # 1. docpact.toml [docpact.rn_patterns_file]
-    patterns_file = ""
-    if isinstance(docpact_cfg, dict):
-        raw_ref = docpact_cfg.get("rn_patterns_file")
-        if isinstance(raw_ref, str):
-            patterns_file = raw_ref
-    if patterns_file:
-        path = _resolver_ruta(root, patterns_file)
+    raw_ref = docpact_cfg.get("rn_patterns_file")
+    if isinstance(raw_ref, str) and raw_ref.strip():
+        path = _resolver_ruta(root, raw_ref)
         if path is not None and path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
                 logger.warning("No se pudo leer %s: %s", path, exc)
             else:
-                patterns = _parse_patterns_json(data)
-                if patterns:
-                    logger.debug(
-                        "Loaded %d RN patterns from %s", len(patterns), path
-                    )
+                return _parse_patterns_json(data), "docpact.toml"
+        else:
+            logger.warning("rn_patterns_file no encontrado: %s", raw_ref)
 
-    # 2. docpact.toml [docpact.rn_patrones] (solo entradas con forma de patron)
-    inline = docpact_cfg.get("rn_patrones", {}) if isinstance(docpact_cfg, dict) else {}
+    # 2. docpact.toml [docpact.rn_patrones]
+    inline = docpact_cfg.get("rn_patrones")
     if isinstance(inline, dict):
-        for rn_id, spec in inline.items():
-            if _es_patron(spec) and str(rn_id) not in patterns:
-                patterns[str(rn_id)] = spec
+        patterns = {
+            str(rn_id): spec for rn_id, spec in inline.items() if _es_patron(spec)
+        }
+        return patterns, "docpact.toml"
 
     # 3. .docpact/rn_patterns.json
-    if not patterns:
-        default_file = root / ".docpact" / "rn_patterns.json"
-        if default_file.is_file():
-            try:
-                data = json.loads(default_file.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
-                logger.warning("No se pudo leer %s: %s", default_file, exc)
-            else:
-                patterns = _parse_patterns_json(data)
-                if patterns:
-                    logger.debug(
-                        "Loaded %d RN patterns from %s", len(patterns), default_file
-                    )
+    default_file = root / ".docpact" / "rn_patterns.json"
+    if default_file.is_file():
+        try:
+            data = json.loads(default_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            logger.warning("No se pudo leer %s: %s", default_file, exc)
+        else:
+            return _parse_patterns_json(data), ".docpact/rn_patterns.json"
 
-    if patterns:
-        return patterns
+    # 4. Proyecto con catálogo propio: no se heredan patrones ajenos.
+    if catalogo_existe(root):
+        return {}, ""
 
-    # 4. Fallback embebido. Si el proyecto declara un catálogo explicito, solo
-    #    aplican los patrones cuya RN exista en ese catálogo. Además, un patrón
-    #    heredado de otro proyecto solo aplica si su archivo existe aquí: de lo
-    #    contrario produce falsos resultados (FAIL) sobre reglas ajenas.
-    catalogo = cargar_catalogo(root)
-    if catalogo:
-        candidatos = {
-            rn_id: spec
-            for rn_id, spec in RN_PATTERNS.items()
-            if rn_id in catalogo
-        }
-    else:
-        candidatos = dict(RN_PATTERNS)
-    return {
-        rn_id: spec
-        for rn_id, spec in candidatos.items()
-        if _archivo_del_patron_existe(root, spec)
-    }
+    # 5. Fallback público: patrones embebidos íntegros.
+    return dict(RN_PATTERNS), "embebido"
 
 
-def _archivo_del_patron_existe(project_root: Path, spec: dict) -> bool:
-    """True si el archivo declarado por el patrón existe en el proyecto."""
-    file_spec = spec.get("file")
-    if not isinstance(file_spec, str) or not file_spec:
-        return False
-    path = _resolver_ruta(project_root, file_spec)
-    return path is not None and path.is_file()
+def _load_patterns(project_root: Path | None = None) -> dict[str, dict]:
+    """Carga patrones RN del proyecto (compatibilidad: solo los patrones)."""
+    return _cargar_patrones(project_root)[0]
 
 
 def _get_patterns(project_root: Path | None = None) -> dict[str, dict]:
-    """Obtiene patrones RN, cacheando por raíz de proyecto.
+    """Obtiene los patrones RN del proyecto.
 
-    La cache es por project_root: dos proyectos distintos nunca comparten
-    patrones.
+    Sin cache: la configuración se relee en cada llamada para que un cambio
+    en .docpact/rn_patterns.json o docpact.toml se refleje de inmediato.
     """
-    if project_root is None:
-        return dict(RN_PATTERNS)
-    key = str(Path(project_root).resolve())
-    cached = _PATTERN_CACHE.get(key)
-    if cached is None:
-        cached = _load_patterns(Path(project_root))
-        _PATTERN_CACHE[key] = cached
-    return cached
+    return _cargar_patrones(project_root)[0]
 
 
 def _read_file(path: Path) -> tuple[str | None, str]:
@@ -283,7 +240,12 @@ def _check_order(source: str, check_keyword: str, operation_keyword: str) -> str
     return "ORDER_FAIL"
 
 
-def _motivo_sin_patron(rn_id: str, root: Path, catalogo: dict[str, dict]) -> str:
+def _motivo_sin_patron(
+    rn_id: str,
+    root: Path,
+    catalogo: dict[str, dict],
+    fuente: str,
+) -> str:
     """Explica por que una RN no tiene patrón de verificación."""
     fuentes = (
         "docpact.toml [docpact.rn_patterns_file], "
@@ -300,12 +262,11 @@ def _motivo_sin_patron(rn_id: str, root: Path, catalogo: dict[str, dict]) -> str
             f"(estado: {estado}){detalle} pero no tiene patron de "
             f"verificacion configurado. Fuentes consultadas: {fuentes}."
         )
-    if rn_id in RN_PATTERNS:
-        archivo = RN_PATTERNS[rn_id].get("file", "")
+    if fuente:
         return (
-            f"El patron embebido de {rn_id} no aplica a este proyecto: no existe "
-            f"el archivo '{archivo}'. Defina un patron propio en "
-            ".docpact/rn_patterns.json o en docpact.toml [docpact.rn_patterns_file]."
+            f"No hay patron de verificacion definido para {rn_id} en la "
+            f"configuracion del proyecto (fuente: {fuente}). "
+            f"Fuentes consultadas: {fuentes}."
         )
     return (
         f"No hay patron de verificacion definido para {rn_id}. "
@@ -322,7 +283,7 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
     order es 'PASS', 'ORDER_FAIL', 'NO_CHECK', o '' (sin check definido).
     """
     root = Path(project_root)
-    patterns = _get_patterns(root)
+    patterns, fuente = _cargar_patrones(root)
     pattern = patterns.get(rn_id)
 
     if pattern is None:
@@ -335,7 +296,7 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
             "found": [],
             "missing": [],
             "order": "",
-            "reason": _motivo_sin_patron(rn_id, root, catalogo),
+            "reason": _motivo_sin_patron(rn_id, root, catalogo, fuente),
             "pattern_source": "",
         }
 
@@ -353,7 +314,7 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
                 f"El patron de {rn_id} no define 'must_contain': no hay "
                 "keywords verificables que revisar."
             ),
-            "pattern_source": "proyecto",
+            "pattern_source": fuente,
         }
 
     file_spec = str(pattern.get("file") or "")
@@ -378,7 +339,7 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
                 f"No se pudo leer el archivo del patron '{file_spec}': {error}. "
                 "Una fuente ilegible nunca puede dar PASS."
             ),
-            "pattern_source": "proyecto",
+            "pattern_source": fuente,
         }
 
     found: list[str] = []
@@ -413,7 +374,7 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
         "missing": missing,
         "order": order,
         "reason": reason,
-        "pattern_source": "proyecto",
+        "pattern_source": fuente,
     }
 
 

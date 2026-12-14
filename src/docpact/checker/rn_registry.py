@@ -166,17 +166,6 @@ def tokens_rn_id(rn_id: str) -> tuple[str, ...]:
     return tuple(tokens)
 
 
-def normalizar_rn_id(rn_id: str) -> str:
-    """Normaliza un ID o pista de RN a la forma 'RN-<TOKENS>'.
-
-    'bit_001' -> 'RN-BIT-001'; 'RN-BIT-001' -> 'RN-BIT-001'; '001' -> 'RN-001'.
-    """
-    tokens = tokens_rn_id(rn_id)
-    if not tokens:
-        return ""
-    return "RN-" + "-".join(tokens)
-
-
 def cargar_registro(project_root: str | Path) -> dict[str, str]:
     """Parsea REGISTRO.md y retorna {RN_ID: descripcion}.
 

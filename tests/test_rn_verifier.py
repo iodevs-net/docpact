@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
+import argparse
 import json
-from pathlib import Path
-from io import StringIO
 import sys
+from io import StringIO
+from pathlib import Path
 
 import pytest
 
 from docpact.checker.rn_verifier import (
     RN_PATTERNS,
     _check_order,
-    _clear_pattern_cache,
-    verify_rn,
-    verify_all_rns,
     print_results,
+    verify_all_rns,
+    verify_rn,
 )
-
 
 # ── Helpers ───────────────────────────────────────────────────────
 
@@ -38,12 +37,12 @@ def _write_catalogo(root: Path, reglas: dict) -> Path:
     return path
 
 
-@pytest.fixture(autouse=True)
-def _cache_limpia():
-    """La cache de patrones se reinicia entre tests."""
-    _clear_pattern_cache()
-    yield
-    _clear_pattern_cache()
+def _write_patrones(root: Path, patrones: dict) -> Path:
+    """Escribe .docpact/rn_patterns.json."""
+    path = root / ".docpact" / "rn_patterns.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"patterns": patrones}, indent=2), encoding="utf-8")
+    return path
 
 
 # ── verify_rn ─────────────────────────────────────────────────────
@@ -84,43 +83,17 @@ def test_verify_rn_fail(tmp_path: Path) -> None:
 
 
 def test_verify_rn_fail_file_missing(tmp_path: Path) -> None:
-    """Patron heredado cuyo archivo no existe en el proyecto -> no aplica."""
+    """Archivo fuente no existe -> FAIL con todos los keywords en missing."""
     result = verify_rn("RN-008", tmp_path)
-
-    assert result["status"] == "NO_PATTERN"
-    assert result["found"] == []
-    assert result["missing"] == []
-    assert result["reason"]
-    assert "soporte/services/tickets.py" in result["reason"]
-
-
-def test_verify_rn_fail_archivo_faltante_de_patron_propio(tmp_path: Path) -> None:
-    """Patron propio del proyecto cuyo archivo fuente falta -> FAIL."""
-    _write_source(
-        tmp_path,
-        ".docpact/rn_patterns.json",
-        json.dumps(
-            {
-                "patterns": {
-                    "RN-904": {
-                        "file": "src/regla.py",
-                        "must_contain": ["REGLA_CLAVE"],
-                    }
-                }
-            }
-        ),
-    )
-    result = verify_rn("RN-904", tmp_path)
 
     assert result["status"] == "FAIL"
     assert result["found"] == []
-    assert result["missing"] == ["REGLA_CLAVE"]
-    assert result["file"] == "src/regla.py"
-    assert result["reason"]
+    assert result["missing"] == ["RESTRINGIDO", "PermissionError"]
+    assert result["file"] == "soporte/services/tickets.py"
 
 
 def test_verify_rn_no_pattern(tmp_path: Path) -> None:
-    """RN no definida en RN_PATTERNS -> NO_PATTERN con motivo explícito."""
+    """RN no definida en RN_PATTERNS -> NO_PATTERN con motivo explicito."""
     result = verify_rn("RN-99999", tmp_path)
 
     assert result["rn_id"] == "RN-99999"
@@ -132,28 +105,28 @@ def test_verify_rn_no_pattern(tmp_path: Path) -> None:
     assert "patron" in result["reason"].lower()
 
 
+def test_pattern_source_embebido(tmp_path: Path) -> None:
+    """Proyecto sin configuracion propia -> la fuente es 'embebido'."""
+    result = verify_rn("RN-008", tmp_path)
+    assert result["pattern_source"] == "embebido"
+
+
 # ── verify_all_rns ────────────────────────────────────────────────
 
 
 def test_verify_all_rns(tmp_path: Path) -> None:
-    """verify_all_rns retorna un resultado por cada patron aplicable al proyecto."""
-    # Solo son aplicables los patrones heredados cuyo archivo existe aqui.
-    _write_source(
-        tmp_path,
-        "soporte/services/tickets.py",
-        "RESTRINGIDO and PermissionError",
-    )
-    _write_source(tmp_path, "soporte/constants.py", "ESTADOS_TERMINALES = ['resuelto']")
-
+    """verify_all_rns retorna una lista con un resultado por cada patron."""
     results = verify_all_rns(tmp_path)
 
     assert isinstance(results, list)
-    checked_ids = {r["rn_id"] for r in results}
-    assert checked_ids == {"RN-008", "RN-006"}
-    assert checked_ids <= set(RN_PATTERNS.keys())
+    assert len(results) == len(RN_PATTERNS)
 
+    checked_ids = {r["rn_id"] for r in results}
+    assert checked_ids == set(RN_PATTERNS.keys())
+
+    # Sin archivos creados, todos deben ser FAIL
     for r in results:
-        assert r["status"] in ("FAIL", "NO_PATTERN", "PASS")
+        assert r["status"] in ("FAIL", "NO_PATTERN")
 
 
 def test_verify_all_rns_mixed(tmp_path: Path) -> None:
@@ -370,25 +343,9 @@ def test_verify_rn_order_no_pattern() -> None:
     assert result["order"] == ""
 
 
-def test_verify_rn_order_file_missing(tmp_path: Path) -> None:
-    """Patron propio con check_before pero archivo faltante -> order NO_CHECK."""
-    _write_source(
-        tmp_path,
-        ".docpact/rn_patterns.json",
-        json.dumps(
-            {
-                "patterns": {
-                    "RN-905": {
-                        "file": "src/regla.py",
-                        "must_contain": ["REGLA_CLAVE"],
-                        "check_before": ".create(",
-                        "blocks": "REGLA_CLAVE",
-                    }
-                }
-            }
-        ),
-    )
-    result = verify_rn("RN-905", tmp_path)
+def test_verify_rn_order_file_missing() -> None:
+    """RN with check_before but file missing -> order NO_CHECK."""
+    result = verify_rn("RN-008", Path("/nonexistent"))
 
     assert result["status"] == "FAIL"
     assert result["order"] == "NO_CHECK"
@@ -397,6 +354,7 @@ def test_verify_rn_order_file_missing(tmp_path: Path) -> None:
 def test_verify_rn_all_have_order_key(tmp_path: Path) -> None:
     """All RN results must include the 'order' key."""
     results = verify_all_rns(tmp_path)
+    assert len(results) > 0
     for r in results:
         assert "order" in r, f"{r['rn_id']} missing 'order' key"
         assert r["order"] in ("", "PASS", "ORDER_FAIL", "NO_CHECK")
@@ -426,30 +384,26 @@ def test_print_results_shows_order_column(tmp_path: Path) -> None:
     assert "ORDER:" in output
 
 
-# ── DP10: catálogo, configuración propia y aislamiento por proyecto ──────────
+# ── DP10: catálogo, configuración propia y ausencia de cache ───────
 
 
 class TestPatronesPropiosDelProyecto:
     def test_dot_docpact_tiene_prioridad_sobre_embebidos(self, tmp_path: Path) -> None:
         """La configuración del proyecto manda: los patrones embebidos no se mezclan."""
         _write_source(tmp_path, "src/regla.py", "REGLA_CLAVE\n")
-        _write_source(
+        _write_patrones(
             tmp_path,
-            ".docpact/rn_patterns.json",
-            json.dumps(
-                {
-                    "patterns": {
-                        "RN-900": {
-                            "description": "Regla propia",
-                            "file": "src/regla.py",
-                            "must_contain": ["REGLA_CLAVE"],
-                        }
-                    }
+            {
+                "RN-900": {
+                    "description": "Regla propia",
+                    "file": "src/regla.py",
+                    "must_contain": ["REGLA_CLAVE"],
                 }
-            ),
+            },
         )
         result = verify_rn("RN-900", tmp_path)
         assert result["status"] == "PASS"
+        assert result["pattern_source"] == ".docpact/rn_patterns.json"
 
         ids = {r["rn_id"] for r in verify_all_rns(tmp_path)}
         assert ids == {"RN-900"}
@@ -481,26 +435,22 @@ class TestPatronesPropiosDelProyecto:
         result = verify_rn("RN-901", tmp_path)
         assert result["status"] == "PASS"
         assert result["file"] == "src/regla.py"
+        assert result["pattern_source"] == "docpact.toml"
 
     def test_ruta_de_patron_resuelta_contra_project_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Ejecutar desde otro cwd no cambia la resolución del archivo del patrón."""
         _write_source(tmp_path, "src/regla.py", "REGLA_CLAVE\n")
-        _write_source(
+        _write_patrones(
             tmp_path,
-            ".docpact/rn_patterns.json",
-            json.dumps(
-                {
-                    "patterns": {
-                        "RN-902": {
-                            "description": "Regla con ruta relativa",
-                            "file": "src/regla.py",
-                            "must_contain": ["REGLA_CLAVE"],
-                        }
-                    }
+            {
+                "RN-902": {
+                    "description": "Regla con ruta relativa",
+                    "file": "src/regla.py",
+                    "must_contain": ["REGLA_CLAVE"],
                 }
-            ),
+            },
         )
         otro = tmp_path / "otro"
         otro.mkdir()
@@ -509,67 +459,65 @@ class TestPatronesPropiosDelProyecto:
         assert result["status"] == "PASS"
         assert result["found"] == ["REGLA_CLAVE"]
 
-    def test_cache_no_mezcla_proyectos(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Dos proyectos distintos no comparten patrones (cache por project_root)."""
+    def test_proyectos_distintos_no_comparten_patrones(self, tmp_path: Path) -> None:
+        """Dos proyectos distintos no comparten patrones."""
         proyecto_a = tmp_path / "a"
         proyecto_b = tmp_path / "b"
         proyecto_a.mkdir()
         proyecto_b.mkdir()
         _write_source(proyecto_a, "src/regla.py", "REGLA_A\n")
         _write_source(proyecto_b, "src/regla.py", "REGLA_B\n")
-        _write_source(
+        _write_patrones(
             proyecto_a,
-            ".docpact/rn_patterns.json",
-            json.dumps(
-                {
-                    "patterns": {
-                        "RN-A": {
-                            "file": "src/regla.py",
-                            "must_contain": ["REGLA_A"],
-                        }
-                    }
-                }
-            ),
+            {"RN-A": {"file": "src/regla.py", "must_contain": ["REGLA_A"]}},
         )
-        _write_source(
+        _write_patrones(
             proyecto_b,
-            ".docpact/rn_patterns.json",
-            json.dumps(
-                {
-                    "patterns": {
-                        "RN-B": {
-                            "file": "src/regla.py",
-                            "must_contain": ["REGLA_B"],
-                        }
-                    }
-                }
-            ),
+            {"RN-B": {"file": "src/regla.py", "must_contain": ["REGLA_B"]}},
         )
         assert verify_rn("RN-A", proyecto_a)["status"] == "PASS"
         assert verify_rn("RN-B", proyecto_b)["status"] == "PASS"
         assert verify_rn("RN-A", proyecto_b)["status"] == "NO_PATTERN"
         assert verify_rn("RN-B", proyecto_a)["status"] == "NO_PATTERN"
 
+    def test_cambio_de_configuracion_se_refleja_sin_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """Sin cache rancia: cambiar .docpact/rn_patterns.json se refleja."""
+        _write_source(tmp_path, "src/regla.py", "REGLA_CLAVE\n")
+        _write_patrones(
+            tmp_path,
+            {"RN-903": {"file": "src/regla.py", "must_contain": ["REGLA_CLAVE"]}},
+        )
+        assert verify_rn("RN-903", tmp_path)["status"] == "PASS"
+
+        # Se cambia la configuracion en el mismo project_root
+        _write_patrones(
+            tmp_path,
+            {"RN-903": {"file": "src/regla.py", "must_contain": ["OTRA_CLAVE"]}},
+        )
+        resultado = verify_rn("RN-903", tmp_path)
+        assert resultado["status"] == "FAIL"
+        assert resultado["missing"] == ["OTRA_CLAVE"]
+
+        # Y se agrega un patron nuevo
+        _write_patrones(
+            tmp_path,
+            {
+                "RN-903": {"file": "src/regla.py", "must_contain": ["REGLA_CLAVE"]},
+                "RN-904": {"file": "src/regla.py", "must_contain": ["REGLA_CLAVE"]},
+            },
+        )
+        assert verify_rn("RN-904", tmp_path)["status"] == "PASS"
+
     def test_archivo_fuente_ilegible_es_fail(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Un archivo fuente ilegible da FAIL, nunca PASS."""
         fuente = _write_source(tmp_path, "src/regla.py", "REGLA_CLAVE\n")
-        _write_source(
+        _write_patrones(
             tmp_path,
-            ".docpact/rn_patterns.json",
-            json.dumps(
-                {
-                    "patterns": {
-                        "RN-903": {
-                            "file": "src/regla.py",
-                            "must_contain": ["REGLA_CLAVE"],
-                        }
-                    }
-                }
-            ),
+            {"RN-905": {"file": "src/regla.py", "must_contain": ["REGLA_CLAVE"]}},
         )
         original = Path.read_text
 
@@ -579,7 +527,7 @@ class TestPatronesPropiosDelProyecto:
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, "read_text", fake_read_text)
-        result = verify_rn("RN-903", tmp_path)
+        result = verify_rn("RN-905", tmp_path)
         assert result["status"] == "FAIL"
         assert result["found"] == []
         assert "legible" in result["reason"]
@@ -604,10 +552,10 @@ class TestPatronesPropiosDelProyecto:
         assert "catalogo" in result["reason"].lower()
         assert "soporte/models.py" in result["reason"]
 
-    def test_patrones_embebidos_no_se_aplican_a_otro_proyecto(
+    def test_catalogo_propio_no_hereda_patrones_embebidos(
         self, tmp_path: Path
     ) -> None:
-        """Un catálogo propio sin esa RN invalida el patrón embebido heredado."""
+        """Un proyecto con catálogo propio no hereda patrones de otro proyecto."""
         _write_catalogo(
             tmp_path,
             {
@@ -620,6 +568,113 @@ class TestPatronesPropiosDelProyecto:
                 }
             },
         )
-        results = verify_all_rns(tmp_path)
-        assert results == []
+        assert verify_all_rns(tmp_path) == []
         assert verify_rn("RN-008", tmp_path)["status"] == "NO_PATTERN"
+
+
+# ── CLI verify-rn ─────────────────────────────────────────────────
+
+
+class TestCliVerifyRn:
+    def _args(self, root: Path, json_out: bool = False) -> argparse.Namespace:
+        return argparse.Namespace(project_root=str(root), json=json_out)
+
+    def test_cmd_verify_rns_sin_config_usa_fallback_embebido(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """Proyecto sin configuracion propia: aplica el fallback embebido."""
+        from docpact.cli.commands.check import cmd_verify_rns
+
+        code = cmd_verify_rns(self._args(tmp_path))
+        captured = capsys.readouterr()
+        # Los patrones embebidos se aplican y sus archivos no existen -> FAIL.
+        assert code == 1
+        assert "RN-008" in captured.out
+        assert "Motivo:" in captured.out
+
+    def test_cmd_verify_rns_con_catalogo_sin_patrones(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """Con catálogo explícito informa cuántas reglas no tienen patrón."""
+        from docpact.cli.commands.check import cmd_verify_rns
+
+        _write_catalogo(
+            tmp_path,
+            {"RN-001": {"must": "Regla", "files": [], "has_test": False}},
+        )
+        code = cmd_verify_rns(self._args(tmp_path))
+        captured = capsys.readouterr()
+        assert code == 0
+        assert "1 reglas" in captured.out
+        assert "catálogo explícito" in captured.out
+
+    def test_cmd_verify_rns_proyecto_sin_patones_ni_catalogo(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """Proyecto con catálogo vacío de reglas informa que no hay patrones."""
+        from docpact.cli.commands.check import cmd_verify_rns
+
+        # Catálogo explícito (proyecto con inventario propio) sin patrones.
+        (tmp_path / ".agents" / "registry").mkdir(parents=True)
+        (tmp_path / ".agents" / "registry" / "rules.json").write_text(
+            "{}", encoding="utf-8"
+        )
+        code = cmd_verify_rns(self._args(tmp_path))
+        captured = capsys.readouterr()
+        assert code == 0
+        assert "Sin patrones RN configurados" in captured.out
+
+    def test_cmd_verify_rns_json_preserva_formato(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """El modo JSON devuelve una lista de dicts con las claves públicas."""
+        from docpact.cli.commands.check import cmd_verify_rns
+
+        _write_source(tmp_path, "src/regla.py", "REGLA_CLAVE\n")
+        _write_patrones(
+            tmp_path,
+            {"RN-906": {"file": "src/regla.py", "must_contain": ["REGLA_CLAVE"]}},
+        )
+        code = cmd_verify_rns(self._args(tmp_path, json_out=True))
+        captured = capsys.readouterr()
+        assert code == 0
+        datos = json.loads(captured.out)
+        assert isinstance(datos, list)
+        assert datos[0]["rn_id"] == "RN-906"
+        for clave in ("rn_id", "status", "found", "missing", "order", "reason"):
+            assert clave in datos[0]
+
+    def test_cmd_verify_rns_devuelve_1_con_fallos(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """Un patrón FAIL hace que el comando devuelva 1."""
+        from docpact.cli.commands.check import cmd_verify_rns
+
+        _write_source(tmp_path, "src/regla.py", "REGLA_CLAVE\n")
+        _write_patrones(
+            tmp_path,
+            {"RN-907": {"file": "src/regla.py", "must_contain": ["OTRA_CLAVE"]}},
+        )
+        code = cmd_verify_rns(self._args(tmp_path))
+        assert code == 1
+
+    def test_print_rn_results_muestra_motivo(
+        self, capsys: pytest.CaptureFixture
+    ) -> None:
+        """La salida legible incluye el motivo de cada resultado."""
+        from docpact.cli.commands.check import _print_rn_results
+
+        _print_rn_results(
+            [
+                {
+                    "rn_id": "RN-001",
+                    "status": "NO_PATTERN",
+                    "description": "Regla",
+                    "reason": "no hay patron configurado",
+                }
+            ]
+        )
+        captured = capsys.readouterr()
+        assert "RN-001" in captured.out
+        assert "Motivo:" in captured.out
+        assert "no hay patron configurado" in captured.out

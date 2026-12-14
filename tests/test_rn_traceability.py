@@ -6,7 +6,6 @@ temporal con archivos stub que simulan CONTRATOs, tests, y docpact.toml.
 
 from __future__ import annotations
 
-import os
 import textwrap
 from pathlib import Path
 
@@ -23,7 +22,6 @@ from docpact.checker.rn_traceability import (
     build_traceability,
     print_traceability,
 )
-
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -501,6 +499,25 @@ class TestCatalogoExplicito:
         assert "RN-bit_001" not in matrix
         assert matrix["RN-BIT-001"]["status"] == "FULL"
 
+    def test_pista_sin_catalogo_no_emite_clave_espuria(self, project: Path) -> None:
+        """Sin catalogo, si el archivo trae el ID canonico no se duplica la pista."""
+        _write_file(
+            project / "tests" / "rn" / "test_rn_bit_001.py",
+            '# RN-BIT-001\ndef test_bit():\n    assert 1 + 1 == 2\n'
+        )
+        matrix = build_traceability(project)
+        assert "RN-BIT-001" in matrix
+        assert "RN-bit_001" not in matrix
+
+    def test_pista_sin_catalogo_se_usa_sin_id_canonico(self, project: Path) -> None:
+        """Sin catalogo ni ID canonico en el archivo, la pista si se usa."""
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            'def test_validar():\n    assert 1 + 1 == 2\n'
+        )
+        matrix = build_traceability(project)
+        assert "RN-001" in matrix
+
     def test_catalogo_trae_rn_que_solo_existe_en_catalogo(self, project: Path) -> None:
         """RN declarada solo en el catálogo aparece igual en la matriz."""
         _write_catalogo(
@@ -605,6 +622,47 @@ class TestEvidenciaSuficiente:
         assert matrix["RN-001"]["status"] == "PARTIAL"
         assert "trivial" in matrix["RN-001"]["reason"]
 
+    def test_setup_previo_no_salva_assert_trivial(self, project: Path) -> None:
+        """'x = 1; assert True' sigue siendo trivial -> PARTIAL, nunca FULL."""
+        _write_file(
+            project / "src" / "app.py",
+            'def validar():\n    """CONTRATO:\n    rn: [RN-001]\n    """\n    pass\n'
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            'def test_fake():\n    x = 1\n    assert True\n'
+        )
+        matrix = build_traceability(project)
+        assert matrix["RN-001"]["status"] == "PARTIAL"
+        assert "trivial" in matrix["RN-001"]["reason"]
+
+    def test_setup_sin_verificacion_no_es_prueba(self, project: Path) -> None:
+        """'x = 1; y = 2' no verifica nada -> PARTIAL, nunca FULL."""
+        _write_file(
+            project / "src" / "app.py",
+            'def validar():\n    """CONTRATO:\n    rn: [RN-001]\n    """\n    pass\n'
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            'def test_sin_assert():\n    x = 1\n    y = 2\n'
+        )
+        matrix = build_traceability(project)
+        assert matrix["RN-001"]["status"] == "PARTIAL"
+        assert "trivial" in matrix["RN-001"]["reason"]
+
+    def test_pytest_raises_es_verificacion_real(self, project: Path) -> None:
+        """pytest.raises cuenta como verificacion real -> FULL."""
+        _write_file(
+            project / "src" / "app.py",
+            'def validar():\n    """CONTRATO:\n    rn: [RN-001]\n    """\n    pass\n'
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            'import pytest\n\ndef test_error():\n    with pytest.raises(ValueError):\n        raise ValueError(\'x\')\n'
+        )
+        matrix = build_traceability(project)
+        assert matrix["RN-001"]["status"] == "FULL"
+
     def test_prueba_vacia_no_es_full(self, project: Path) -> None:
         """Archivo de test sin funciones test_* → PARTIAL."""
         _write_file(
@@ -653,29 +711,63 @@ class TestEvidenciaSuficiente:
         assert matrix["RN-001"]["status"] == "FULL"
 
     def test_trivial_en_un_archivo_y_valida_en_otro(self, project: Path) -> None:
-        """Trivial en un archivo + válida en otro → FULL."""
+        # Semantica: las pruebas triviales no bloquean por si solas; solo si
+        # TODAS las funciones de prueba de la RN son triviales el estado baja
+        # a PARTIAL. Una prueba trivial junto a otra real no impide FULL.
+        """Misma RN con prueba trivial y otra real -> FULL."""
         _write_file(
             project / "src" / "app.py",
-            """\
-            def validar():
-                \"\"\"
-                CONTRATO:
-                rn: [RN-001]
-                \"\"\"
-                pass
-            """,
+            'def validar():\n    """CONTRATO:\n    rn: [RN-002]\n    """\n    pass\n'
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_trivial():\n    pass\n",
+            '# RN-002\ndef test_trivial():\n    pass\n'
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_002.py",
-            "def test_real():\n    assert 1 + 1 == 2\n",
+            '# RN-002\ndef test_real():\n    assert 1 + 1 == 2\n'
         )
         matrix = build_traceability(project)
-        assert matrix["RN-001"]["status"] == "PARTIAL"
-        assert matrix["RN-002"]["status"] == "TEST_ONLY"
+        archivos = [t["file"] for t in matrix["RN-002"]["test_files"]]
+        assert len(archivos) == 2
+        assert matrix["RN-002"]["status"] == "FULL"
+
+    def test_archivo_ilegible_bloquea_full(self, project: Path) -> None:
+        """Una evidencia rota (ilegible) bloquea FULL aunque otra sea real."""
+        # El catalogo declara que la RN-002 se prueba en test_rn_001.py.
+        _write_catalogo(
+            project,
+            {
+                "RN-002": {
+                    "must": "Regla con evidencia rota",
+                    "files": ["src/app.py"],
+                    "test_file": "tests/rn/test_rn_001.py",
+                    "has_test": True,
+                    "status": "IMPLEMENTED",
+                }
+            },
+        )
+        _write_file(
+            project / "src" / "app.py",
+            'def validar():\n    """CONTRATO:\n    rn: [RN-002]\n    """\n    pass\n'
+        )
+        roto = _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            'def test_real():\n    assert 1 + 1 == 2\n'
+        )
+        original = Path.read_text
+
+        def fake_read_text(self: Path, *args, **kwargs):
+            if self == roto:
+                raise PermissionError(13, "Permission denied")
+            return original(self, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Path, "read_text", fake_read_text)
+            matrix = build_traceability(project)
+
+        assert matrix["RN-002"]["status"] == "PARTIAL"
+        assert "legible" in matrix["RN-002"]["reason"]
 
     def test_marcador_sin_prueba(self, project: Path) -> None:
         """Marcador # RN-XXX sin prueba asociada → DECLARED_ONLY, nunca FULL."""
@@ -758,36 +850,6 @@ class TestEvidenciaSuficiente:
         matrix = build_traceability(project)
         assert matrix["RN-001"]["status"] == "PARTIAL"
         assert "legible" in matrix["RN-001"]["reason"]
-
-    def test_archivo_de_prueba_sin_permisos(
-        self, project: Path
-    ) -> None:
-        """ chmod 000: si el filesystem lo permite, el archivo es ilegible."""
-        _write_file(
-            project / "src" / "app.py",
-            """\
-            def validar():
-                \"\"\"
-                CONTRATO:
-                rn: [RN-001]
-                \"\"\"
-                pass
-            """,
-        )
-        test_file = _write_file(
-            project / "tests" / "rn" / "test_rn_001.py",
-            "def test_real():\n    assert 1 + 1 == 2\n",
-        )
-        test_file.chmod(0o000)
-        try:
-            if os.access(test_file, os.R_OK):
-                pytest.skip("el filesystem sigue permitiendo leer el archivo")
-            matrix = build_traceability(project)
-            assert matrix["RN-001"]["status"] == "PARTIAL"
-            assert "legible" in matrix["RN-001"]["reason"]
-        finally:
-            test_file.chmod(0o644)
-
 
 class TestResolucionDeRutas:
     """Las rutas siempre se resuelven contra project_root, nunca contra cwd."""

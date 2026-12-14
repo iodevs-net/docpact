@@ -484,7 +484,6 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def cmd_verify_rns(args: argparse.Namespace) -> int:
     """Comando verify-rn: verifica que patrones RN existan en código fuente."""
-    from docpact.checker.rn_registry import cargar_catalogo
     from docpact.checker.rn_verifier import verify_all_rns
 
     project_root = Path(args.project_root).resolve()

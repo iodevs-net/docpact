@@ -10,7 +10,6 @@ from docpact.checker.rn_registry import (
     cargar_registro,
     catalogo_existe,
     es_rn_placeholder,
-    normalizar_rn_id,
     tokens_rn_id,
 )
 
@@ -115,13 +114,6 @@ class TestNormalizacionDeIds:
         assert tokens_rn_id("RN-BIT-001") == ("BIT", "001")
         assert tokens_rn_id("bit_001") == ("BIT", "001")
         assert tokens_rn_id("horas_002_email") == ("HORAS", "002", "EMAIL")
-
-    def test_normalizar(self) -> None:
-        assert normalizar_rn_id("bit_001") == "RN-BIT-001"
-        assert normalizar_rn_id("RN-BIT-001") == "RN-BIT-001"
-        assert normalizar_rn_id("001") == "RN-001"
-        assert normalizar_rn_id("") == ""
-
 
 class TestPlaceholders:
     def test_placeholders(self) -> None:
