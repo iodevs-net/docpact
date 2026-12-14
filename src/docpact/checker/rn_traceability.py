@@ -669,9 +669,15 @@ def _invoca_funcion_declarada(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) 
             return True
     for cadena in prueba.cadenas_llamadas:
         modulo, _, atributo = cadena.rpartition(".")
-        if not modulo or modulo not in unidad.modules:
+        if not modulo or not atributo:
             continue
-        funciones = unidad.funciones_de(modulo)
+        if modulo in prueba.nombres_locales:
+            # Un local con el mismo nombre tapa al import: no cuenta.
+            continue
+        modulo_resuelto = prueba.alias_modulos.get(modulo, modulo)
+        if modulo_resuelto not in unidad.modules:
+            continue
+        funciones = unidad.funciones_de(modulo_resuelto)
         if not funciones or atributo in funciones:
             return True
     return False

@@ -548,3 +548,40 @@ def test_raise_manual_dentro_de_raises_no_acredita(codigo: str):
     """Un raise manual de la excepcion esperada tautologiza el bloque."""
     assert _evidencia(codigo) is False
 
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert isinstance(validar(2), object)",
+        "assert isinstance(validar(2), (int, object))",
+        "assert repr(validar(2))",
+        "assert bool(repr(validar(2)))",
+        "assert 'x' + str(validar(2))",
+        "assert str(validar(2)) + 'x'",
+        "assert f'x{validar(2)}'",
+        "assert [validar(2)] == [validar(2)]",
+        "assert (validar(2),) == (validar(2),)",
+        "assert {'k': validar(2)} == {'k': validar(2)}",
+        "assert validar(2) == validar(2)",
+    ],
+)
+def test_assert_con_verdad_invariante_no_acredita(codigo: str):
+    """La verdad del assert es invariante: no depende del resultado."""
+    assert _evidencia(codigo) is False
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert isinstance(validar(2), (int, str))",
+        "assert repr(validar(2)) == '4'",
+        "assert '4' in str(validar(2))",
+        "assert validar(2) == validar(3)",
+        "assert [validar(2)] == [validar(3)]",
+        "assert [validar(2)] == [4]",
+    ],
+)
+def test_assert_que_no_es_invariante_si_acredita(codigo: str):
+    """La verdad depende del valor real de la llamada: el assert si acredita."""
+    assert _evidencia(codigo) is True
+

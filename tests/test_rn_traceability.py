@@ -1608,3 +1608,88 @@ class TestAssertConValorEfectivoConstante:
         )
         assert _estado(project) == "PARTIAL"
 
+
+# ─── DP10-v2 fix v5: verdad invariante y alias de modulo ─────────────────────
+
+
+class TestVerdadInvariante:
+    """Un assert cuya verdad es invariante no acredita la RN."""
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "assert isinstance(validar(2), object)",
+            "assert isinstance(validar(2), (int, object))",
+            "assert repr(validar(2))",
+            "assert bool(repr(validar(2)))",
+            "assert 'x' + str(validar(2))",
+            "assert str(validar(2)) + 'x'",
+            "assert f'x{validar(2)}'",
+            "assert [validar(2)] == [validar(2)]",
+            "assert (validar(2),) == (validar(2),)",
+            "assert {'k': validar(2)} == {'k': validar(2)}",
+            "assert validar(2) == validar(2)",
+        ],
+    )
+    def test_assert_con_verdad_invariante_es_partial(
+        self, project: Path, cuerpo: str
+    ) -> None:
+        """La verdad del assert no depende del valor real de la llamada."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "assert isinstance(validar(2), (int, str))",
+            "assert repr(validar(2)) == '4'",
+            "assert '4' in str(validar(2))",
+            "assert validar(2) == validar(3)",
+            "assert [validar(2)] == [validar(3)]",
+            "assert [validar(2)] == [4]",
+        ],
+    )
+    def test_assert_que_no_es_invariante_es_full(
+        self, project: Path, cuerpo: str
+    ) -> None:
+        """La verdad depende del valor real: el assert si acredita."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "FULL"
+
+
+class TestAliasDeModulo:
+    """'import app as x' resuelve al modulo declarado."""
+
+    def test_import_de_modulo_con_alias_es_full(self, project: Path) -> None:
+        """El alias del modulo se resuelve: el atributo si es la unidad."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app as x\n\n\n"
+            "def test_algo():\n"
+            "    assert x.validar(2) == 4\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_alias_de_modulo_shadowed_no_es_full(self, project: Path) -> None:
+        """Un local que tapa al alias del modulo no acredita la RN."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app as x\n\n\n"
+            "def test_algo():\n"
+            "    x = object()\n"
+            "    assert x.validar(2) == 4\n",
+        )
+        assert _estado(project) == "PARTIAL"
+

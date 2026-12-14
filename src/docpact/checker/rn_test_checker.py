@@ -212,6 +212,7 @@ class AnalisisPrueba:
     atributos_usados: frozenset[str] = frozenset()
     nombres_locales: frozenset[str] = frozenset()
     alias_originales: Mapping[str, str] = field(default_factory=dict)
+    alias_modulos: Mapping[str, str] = field(default_factory=dict)
 
 
 # ── Utilidades AST ──────────────────────────────────────────────────────────
@@ -1121,6 +1122,21 @@ def _alias_originales(tree: ast.Module) -> dict[str, str]:
     return mapa
 
 
+def _alias_modulos(tree: ast.Module) -> dict[str, str]:
+    """Mapa alias de modulo -> modulo importado ('import app as x' -> 'app').
+
+    Solo los 'import' directos aliasan un MODULO: 'from app import validar'
+    importa un simbolo, no un modulo.
+    """
+    mapa: dict[str, str] = {}
+    for nodo in ast.walk(tree):
+        if isinstance(nodo, ast.Import):
+            for alias in nodo.names:
+                nombre = alias.asname or alias.name.split(".")[0]
+                mapa[nombre] = alias.name
+    return mapa
+
+
 def _referencias_de_archivo(nodo: ast.AST) -> frozenset[str]:
     """Strings del test que parecen rutas o archivos del proyecto."""
     referencias: set[str] = set()
@@ -1203,6 +1219,7 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
 
     importaciones = _importaciones(tree)
     alias_originales = _alias_originales(tree)
+    alias_modulos = _alias_modulos(tree)
     helpers = _funciones_de_modulo(tree)
     cache_helpers: dict[str, _Contexto] = {}
     analisis: list[AnalisisPrueba] = []
@@ -1232,6 +1249,11 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
             for simbolo, _ in usadas
             if simbolo in alias_originales and alias_originales[simbolo] != simbolo
         }
+        aliases_modulo = {
+            simbolo: alias_modulos[simbolo]
+            for simbolo, _ in usadas
+            if simbolo in alias_modulos and alias_modulos[simbolo] != simbolo
+        }
         if ctx.terminador == "omitida":
             motivo = "omitida por decorador de skip/xfail"
         elif ctx.evidencia:
@@ -1255,6 +1277,7 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
                 atributos_usados=atributos_conocidas,
                 nombres_locales=frozenset(ctx.nombres_locales),
                 alias_originales=aliases,
+                alias_modulos=aliases_modulo,
             )
         )
     return analisis

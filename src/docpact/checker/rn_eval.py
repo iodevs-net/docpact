@@ -28,6 +28,26 @@ no se puede decidir porque el resultado de la llamada fluye a una operacion
 opaca real (comparacion con otro valor, atributo, llamada externa), el assert
 acredita: puede fallar cuando la unidad cambie.
 
+INVARIANCIAS
+------------
+Hay aserciones cuya verdad NO depende del valor de la llamada porque la
+semantica del lenguaje la fija. El evaluador las reconoce por regla general:
+
+- isinstance(expr, object) (o una tupla que incluya object) es siempre True.
+- repr(expr) siempre devuelve una cadena NO vacia: su verdad es True, pero su
+  contenido se desconoce (repr(x) == '4' sigue siendo INDETERMINADO).
+- La concatenacion de textos con al menos un fragmento constante no vacio
+  ("lit" + texto, texto + "lit", f"lit{expr}") siempre es una cadena no vacia:
+  verdad True, contenido desconocido. Solo se afirma cuando el otro operando
+  es de tipo texto conocido; si puede lanzar TypeError, no se decide.
+- La comparacion reflexiva estructural (misma expresion en ambos lados, o
+  contenedores cuyos elementos coinciden 1 a 1 en clave/posicion) tiene verdad
+  constante: True para ==, <= y >=; para is entre llamadas distintas es False
+  (dos llamadas producen objetos distintos).
+
+Todas ellas siguen siendo TRIVIALES: la verdad es identica con los dos
+centinelas, asi que el assert no acredita la RN.
+
 CONTRATO:
 input:
   test: ast.AST — expresion del assert.
@@ -75,6 +95,18 @@ class Mapa(Valor):
 
 
 @dataclass(frozen=True)
+class Cadena(Valor):
+    """Texto cuyo contenido se desconoce.
+
+    'puede_vacia' distingue un texto que puede estar vacio (verdad
+    indeterminada: 'str(x)') de uno que se garantiza no vacio (verdad True:
+    'repr(x)' o '"lit" + texto').
+    """
+
+    puede_vacia: bool = True
+
+
+@dataclass(frozen=True)
 class Opa(Valor):
     """Valor opaco: no se conoce su contenido.
 
@@ -102,6 +134,7 @@ _BUILTINS_PUROS = frozenset({
     "int",
     "len",
     "list",
+    "repr",
     "round",
     "set",
     "sorted",
@@ -130,6 +163,10 @@ def verdad(valor: Valor) -> bool | None:
         return len(valor.elementos) > 0
     if isinstance(valor, Mapa):
         return len(valor.entradas) > 0
+    if isinstance(valor, Cadena):
+        if valor.puede_vacia:
+            return None
+        return True
     if isinstance(valor, Opa):
         if valor.existe:
             return True
@@ -190,6 +227,79 @@ def _agregar(elementos: tuple[Valor, ...], es_any: bool) -> Valor:
     return _constante(not es_any)
 
 
+def _menciona_object(expr: ast.AST) -> bool:
+    """True si la clase de isinstance incluye 'object'."""
+    if isinstance(expr, ast.Tuple):
+        return any(_menciona_object(elemento) for elemento in expr.elts)
+    if isinstance(expr, ast.Name):
+        return expr.id == "object"
+    if isinstance(expr, ast.Attribute):
+        return expr.attr == "object"
+    return False
+
+
+def _es_texto(valor: Valor) -> bool:
+    """True si el valor simbolico es un texto (de contenido desconocido o no)."""
+    if isinstance(valor, Cadena):
+        return True
+    return isinstance(valor, Constante) and isinstance(valor.valor, str)
+
+
+def _es_texto_no_vacio(valor: Valor) -> bool:
+    """True si el texto se garantiza no vacio."""
+    if isinstance(valor, Cadena):
+        return not valor.puede_vacia
+    return (
+        isinstance(valor, Constante)
+        and isinstance(valor.valor, str)
+        and bool(valor.valor)
+    )
+
+
+def _equivalencia_estructural(izq: ast.AST, der: ast.AST) -> bool:
+    """True si dos expresiones son estructuralmente equivalentes.
+
+    Mismo texto AST (misma llamada con los mismos argumentos) o contenedores
+    cuyos elementos coinciden 1 a 1 en posicion o en clave.
+    """
+    if isinstance(izq, (ast.List, ast.Tuple, ast.Set)) and isinstance(
+        der, (ast.List, ast.Tuple, ast.Set)
+    ):
+        if type(izq) is not type(der) or len(izq.elts) != len(der.elts):
+            return False
+        return all(
+            _equivalencia_estructural(a, b) for a, b in zip(izq.elts, der.elts)
+        )
+    if isinstance(izq, ast.Dict) and isinstance(der, ast.Dict):
+        if len(izq.keys) != len(der.keys):
+            return False
+        for clave_a, clave_b, valor_a, valor_b in zip(
+            izq.keys, der.keys, izq.values, der.values
+        ):
+            if clave_a is None or clave_b is None:
+                return False
+            if not _equivalencia_estructural(clave_a, clave_b):
+                return False
+            if not _equivalencia_estructural(valor_a, valor_b):
+                return False
+        return True
+    return ast.dump(izq) == ast.dump(der)
+
+
+def _resultado_reflexivo(op: ast.cmpop, nodo: ast.AST) -> bool | None:
+    """Verdad de una comparacion reflexiva estructural (None si no aplica)."""
+    if isinstance(op, (ast.Eq, ast.LtE, ast.GtE)):
+        return True
+    if isinstance(op, ast.NotEq):
+        return False
+    if isinstance(op, ast.Is):
+        # Un nombre es el mismo objeto; dos llamadas son objetos distintos.
+        return isinstance(nodo, (ast.Name, ast.Attribute))
+    if isinstance(op, ast.IsNot):
+        return not isinstance(nodo, (ast.Name, ast.Attribute))
+    return None
+
+
 def _evaluar_llamada(
     node: ast.Call,
     env: dict[str, Valor],
@@ -206,6 +316,13 @@ def _evaluar_llamada(
     argumentos = _evaluar_argumentos(node, env, centinela)
 
     if isinstance(func, ast.Name):
+        if nombre == "isinstance":
+            if len(argumentos) != 2:
+                return _indeterminado()
+            if _menciona_object(node.args[1]):
+                # Todo objeto es instancia de object: siempre True.
+                return _constante(True)
+            return _indeterminado()
         if nombre in _BUILTINS_OPACOS:
             return _indeterminado()
         if nombre == "len":
@@ -253,13 +370,31 @@ def _evaluar_llamada(
                     entradas.append((elemento.elementos[0], elemento.elementos[1]))
                 return Mapa(tuple(entradas))
             return _indeterminado()
-        if nombre in ("abs", "round", "int", "float", "str", "repr"):
+        if nombre == "str":
+            if len(argumentos) != 1:
+                return _indeterminado()
+            if isinstance(argumentos[0], Constante):
+                try:
+                    return _constante(str(argumentos[0].valor))
+                except (TypeError, ValueError, OverflowError):
+                    return _indeterminado()
+            # str(x) es un texto que puede estar vacio: verdad indeterminada.
+            return Cadena(puede_vacia=True)
+        if nombre == "repr":
+            if len(argumentos) != 1:
+                return _indeterminado()
+            # repr(x) siempre devuelve una cadena no vacia.
+            return Cadena(puede_vacia=False)
+        if nombre in ("abs", "round", "int", "float"):
             if len(argumentos) != 1 or not isinstance(argumentos[0], Constante):
                 return _indeterminado()
             try:
                 return _constante(getattr(builtins, nombre)(argumentos[0].valor))
             except (TypeError, ValueError, OverflowError):
                 return _indeterminado()
+        if nombre in _BUILTINS_PUROS:
+            # Builtin puro todavia sin modelo exacto: no se puede decidir.
+            return _indeterminado()
 
     # Llamada no modelada: su resultado es opaco (puede ser None).
     return Opa(existe=False, centinela=centinela)
@@ -268,6 +403,9 @@ def _evaluar_llamada(
 def _comparar(izq: Valor, op: ast.cmpop, der: Valor) -> bool | None:
     """Compara dos valores simbolicos: None si no se puede decidir."""
     if isinstance(izq, Indeterminado) or isinstance(der, Indeterminado):
+        return None
+    if isinstance(izq, Cadena) or isinstance(der, Cadena):
+        # Texto de contenido desconocido: la comparacion no se puede decidir.
         return None
     izquierda_es_none = isinstance(izq, Constante) and izq.valor is None
     derecha_es_none = isinstance(der, Constante) and der.valor is None
@@ -353,14 +491,52 @@ def _evaluar(node: ast.AST, env: dict[str, Valor], centinela: str) -> Valor:
         return _indeterminado()
     if isinstance(node, ast.Call):
         return _evaluar_llamada(node, env, centinela)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        izquierda = _evaluar(node.left, env, centinela)
+        derecha = _evaluar(node.right, env, centinela)
+        if (
+            isinstance(izquierda, Constante)
+            and isinstance(izquierda.valor, str)
+            and isinstance(derecha, Constante)
+            and isinstance(derecha.valor, str)
+        ):
+            return _constante(izquierda.valor + derecha.valor)
+        if (_es_texto_no_vacio(izquierda) and _es_texto(derecha)) or (
+            _es_texto_no_vacio(derecha) and _es_texto(izquierda)
+        ):
+            # Un fragmento constante no vacio garantiza un texto no vacio.
+            return Cadena(puede_vacia=False)
+        return _indeterminado()
+    if isinstance(node, ast.JoinedStr):
+        fragmentos: list[str] = []
+        dinamico = False
+        for parte in node.values:
+            if isinstance(parte, ast.Constant) and isinstance(parte.value, str):
+                fragmentos.append(parte.value)
+            else:
+                dinamico = True
+        if not dinamico:
+            return _constante("".join(fragmentos))
+        if any(fragmento != "" for fragmento in fragmentos):
+            # Un fragmento constante no vacio garantiza un texto no vacio.
+            return Cadena(puede_vacia=False)
+        return Cadena(puede_vacia=True)
     if isinstance(node, ast.Compare):
         izquierda = _evaluar(node.left, env, centinela)
+        nodo_izquierdo = node.left
         for op, comparador in zip(node.ops, node.comparators):
+            if _equivalencia_estructural(nodo_izquierdo, comparador):
+                reflexivo = _resultado_reflexivo(op, nodo_izquierdo)
+                if reflexivo is not None:
+                    izquierda = _constante(reflexivo)
+                    nodo_izquierdo = comparador
+                    continue
             derecha = _evaluar(comparador, env, centinela)
             resultado = _comparar(izquierda, op, derecha)
             if resultado is None:
                 return _indeterminado()
             izquierda = _constante(resultado)
+            nodo_izquierdo = comparador
         return izquierda
     if isinstance(node, ast.BoolOp):
         es_or = isinstance(node.op, ast.Or)
