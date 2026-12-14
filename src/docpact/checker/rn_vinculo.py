@@ -1,22 +1,24 @@
 """Dependencias reales del proyecto para acreditar vinculos de trazabilidad RN.
 
 Importar CUALQUIER simbolo de un paquete NO acredita una regla de negocio.
-Este indice responde dos preguntas concretas y verificables en el codigo:
+Este indice responde preguntas concretas y verificables en el codigo:
 
-1. En QUE archivo vive el simbolo que una prueba importa y ejercita
-   (puede ser un reexport dinamico: el simbolo se define en otro modulo).
+1. En QUE archivo vive el simbolo que una prueba importa y ejercita (puede
+   ser un reexport dinamico: el simbolo se define en otro modulo).
 2. Que modulos importa cada archivo del proyecto.
+3. Que funciones invoca cada funcion (call-chain real).
 
-Con eso se puede exigir una RELACION REAL entre lo declarado y lo ejercido: el
-archivo declarado para la RN depende del modulo donde vive el simbolo
-ejercitado (lo importa, aunque sea con un import inline). Eso es muy distinto
-de una mencion textual o de compartir paquete.
+Con eso se puede exigir una RELACION REAL entre lo declarado y lo ejercido:
+el simbolo importado y ejercido por la prueba tiene que estar unido a la
+unidad declarada por una cadena de llamadas (no solo por un import), y el
+archivo declarado para la RN tiene que depender del modulo donde vive ese
+simbolo.
 
 CONTRATO:
 input:
   project_root: Path — Raiz del proyecto a indexar.
 output:
-  IndiceProyecto — simbolos definidos y modulos importados por archivo.
+  IndiceProyecto — simbolos definidos, imports y llamadas por archivo.
 side_effects: ninguno
 """
 
@@ -59,6 +61,9 @@ _DEFINICION = re.compile(
     re.MULTILINE,
 )
 
+# Tope de nodos visitados al seguir una cadena de llamadas.
+_MAX_NODOS = 200
+
 
 def modulos_de_ruta(ruta: PurePosixPath) -> set[str]:
     """Modulos que representa un archivo ('src/app.py' -> 'app')."""
@@ -67,9 +72,16 @@ def modulos_de_ruta(ruta: PurePosixPath) -> set[str]:
         partes.pop(0)
     if not partes:
         return set()
-    modulos = {ruta.stem}
+    if partes[-1] == "__init__.py":
+        partes.pop()
+        if not partes:
+            return set()
+        nombre = partes[-1]
+    else:
+        nombre = PurePosixPath(partes[-1]).stem
+    modulos = {nombre}
     if len(partes) > 1:
-        modulos.add(".".join(partes[:-1] + [ruta.stem]))
+        modulos.add(".".join(partes[:-1] + [nombre]))
     return modulos
 
 
@@ -119,14 +131,31 @@ def _modulos_de_imports(valores: Iterable[str]) -> frozenset[str]:
     return frozenset(modulos)
 
 
+def _nombres_llamados(nodo: ast.AST) -> set[str]:
+    """Nombres de las funciones invocadas dentro de un nodo (llamadas simples)."""
+    nombres: set[str] = set()
+    for sub in ast.walk(nodo):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+            nombres.add(sub.func.id)
+    return nombres
+
+
 @dataclass(frozen=True)
 class IndiceProyecto:
-    """Simbolos definidos y modulos importados por archivo del proyecto."""
+    """Simbolos definidos, imports y llamadas por archivo del proyecto."""
 
     project_root: Path
     definidores: Mapping[str, frozenset[str]]
+    archivos_proyecto: tuple[str, ...] = ()
     _importes: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
+    _alias_por_archivo: dict[str, Mapping[str, str]] = field(
+        default_factory=dict, compare=False
+    )
     _arboles: dict[str, ast.Module | None] = field(default_factory=dict, compare=False)
+    _invocaciones: dict[tuple[str, str], frozenset[str]] = field(
+        default_factory=dict, compare=False
+    )
+    _modulos_cache: dict[str, tuple[str, ...]] = field(default_factory=dict, compare=False)
 
     def definidor_de(self, simbolo: str, modulo: str = "") -> str | None:
         """Archivo que define el simbolo a nivel de modulo (None si es ambiguo).
@@ -161,16 +190,15 @@ class IndiceProyecto:
 
     def modulos_importados(self, ruta: str) -> frozenset[str]:
         """Modulos que importa el archivo (o el __init__.py del paquete)."""
-        candidatos = (ruta, (PurePosixPath(ruta) / "__init__.py").as_posix())
-        for clave in candidatos:
+        for clave in self._claves_de(ruta):
             if clave in self._importes:
                 return self._importes[clave]
         modulos: frozenset[str] = frozenset()
-        for clave in candidatos:
+        for clave in self._claves_de(ruta):
             modulos = self._calcular_importes(clave)
             if modulos:
                 break
-        for clave in candidatos:
+        for clave in self._claves_de(ruta):
             self._importes.setdefault(clave, modulos)
         return modulos
 
@@ -182,6 +210,126 @@ class IndiceProyecto:
                 if importado == objetivo or importado.startswith(objetivo + "."):
                     return True
         return False
+
+    def archivos_de_modulo(self, modulo: str) -> tuple[str, ...]:
+        """Archivos del proyecto que pertenecen al modulo (o a un submodulo)."""
+        if not modulo:
+            return ()
+        if modulo in self._modulos_cache:
+            return self._modulos_cache[modulo]
+        prefijo = modulo + "."
+        resultado = tuple(
+            archivo
+            for archivo in self.archivos_proyecto
+            if any(
+                propio == modulo or propio.startswith(prefijo)
+                for propio in modulos_de_ruta(PurePosixPath(archivo))
+            )
+        )
+        self._modulos_cache[modulo] = resultado
+        return resultado
+
+    def archivos_de_ruta(self, ruta: str) -> tuple[str, ...]:
+        """Archivos que representa una ruta declarada por el proyecto.
+
+        Una ruta como 'soporte/models.py' puede nombrar un modulo O el
+        paquete homonimo ('soporte/models/'). Se devuelven ambos: el
+        archivo y los archivos del directorio homonimo.
+        """
+        if ruta in self._modulos_cache:
+            return self._modulos_cache[ruta]
+        archivos: list[str] = []
+        if (self.project_root / ruta).is_file():
+            archivos.append(ruta)
+        directorio = ruta.removesuffix(".py")
+        prefijo = directorio + "/"
+        for archivo in self.archivos_proyecto:
+            if archivo.startswith(prefijo) and archivo not in archivos:
+                archivos.append(archivo)
+        resultado = tuple(archivos)
+        self._modulos_cache[ruta] = resultado
+        return resultado
+
+    def invocaciones_de(self, archivo: str, funcion: str) -> frozenset[str]:
+        """Nombres de funciones que 'funcion' invoca dentro de 'archivo'."""
+        clave = (archivo, funcion)
+        if clave in self._invocaciones:
+            return self._invocaciones[clave]
+        nombres: set[str] = set()
+        arbol = self._arbol(archivo)
+        if arbol is not None:
+            for nodo in ast.walk(arbol):
+                if (
+                    isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and nodo.name == funcion
+                ):
+                    nombres |= _nombres_llamados(nodo)
+                    break
+        resultado = frozenset(nombres)
+        self._invocaciones[clave] = resultado
+        return resultado
+
+    def invocaciones_de_modulo(self, archivo: str) -> frozenset[str]:
+        """Nombres de funciones invocadas en cualquier punto del archivo."""
+        arbol = self._arbol(archivo)
+        if arbol is None:
+            return frozenset()
+        return frozenset(_nombres_llamados(arbol))
+
+    def destino_de(self, archivo: str, nombre: str) -> tuple[str, str] | None:
+        """(archivo, funcion) a los que apunta un nombre llamado desde 'archivo'."""
+        modulo = self._alias_por_archivo.get(archivo, {}).get(nombre)
+        if modulo:
+            for destino in self.archivos_de_modulo(modulo):
+                if nombre in self.definidores.get(nombre, frozenset()):
+                    return (destino, nombre)
+        definiciones = self.definidores.get(nombre)
+        if definiciones and len(definiciones) == 1:
+            return (next(iter(definiciones)), nombre)
+        return None
+
+    def invoca_en_transito(
+        self,
+        archivo: str,
+        funcion: str,
+        objetivos: Iterable[str],
+    ) -> bool:
+        """True si desde (archivo, funcion) se invoca alguna funcion de 'objetivos'."""
+        objetivos = set(objetivos)
+        pendientes = [(archivo, funcion)]
+        visitados: set[tuple[str, str]] = set()
+        while pendientes and len(visitados) < _MAX_NODOS:
+            actual = pendientes.pop()
+            if actual in visitados:
+                continue
+            visitados.add(actual)
+            for nombre in self.invocaciones_de(*actual):
+                if nombre in objetivos:
+                    return True
+                destino = self.destino_de(actual[0], nombre)
+                if destino is not None:
+                    pendientes.append(destino)
+        return False
+
+    def alcanza_simbolo(self, archivo: str, simbolo: str) -> bool:
+        """True si el archivo, o los modulos que importa, invocan 'simbolo'.
+
+        Es el call-chain desde un archivo declarado: el archivo puede no
+        invocar el simbolo directamente (p.ej. lo delega a un modelo), pero
+        el modulo del que depende si lo invoca.
+        """
+        if simbolo in self.invocaciones_de_modulo(archivo):
+            return True
+        for modulo in self.modulos_importados(archivo):
+            for destino in self.archivos_de_modulo(modulo):
+                if destino == archivo:
+                    continue
+                if simbolo in self.invocaciones_de_modulo(destino):
+                    return True
+        return False
+
+    def _claves_de(self, ruta: str) -> tuple[str, ...]:
+        return (ruta, (PurePosixPath(ruta) / "__init__.py").as_posix())
 
     def _representa_modulo(self, archivo: str, modulo: str) -> bool:
         for propio in modulos_de_ruta(PurePosixPath(archivo)):
@@ -223,18 +371,25 @@ class IndiceProyecto:
             return frozenset()
         resolver = ImportResolver(ruta, self.project_root)
         resolver.visit(arbol)
+        alias: dict[str, str] = {}
+        for nombre, valor in resolver.imports.items():
+            if "." in valor:
+                alias[nombre] = valor.rsplit(".", 1)[0]
+        self._alias_por_archivo.setdefault(clave, MappingProxyType(alias))
         return _modulos_de_imports(resolver.imports.values())
 
 
 def construir_indice(project_root: Path) -> IndiceProyecto:
     """Indexa los simbolos de nivel de modulo de todos los .py del proyecto."""
     definidores: dict[str, set[str]] = {}
+    archivos: list[str] = []
     for archivo in _archivos_python(project_root):
         try:
             fuente = archivo.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         rel = _ruta_relativa(project_root, archivo)
+        archivos.append(rel)
         for simbolo in _simbolos_de_nivel_modulo(fuente):
             definidores.setdefault(simbolo, set()).add(rel)
     return IndiceProyecto(
@@ -242,4 +397,5 @@ def construir_indice(project_root: Path) -> IndiceProyecto:
         definidores=MappingProxyType(
             {simbolo: frozenset(archivos) for simbolo, archivos in definidores.items()}
         ),
+        archivos_proyecto=tuple(sorted(archivos)),
     )

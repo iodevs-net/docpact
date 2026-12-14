@@ -506,6 +506,39 @@ def test_subscript_que_selecciona_una_llamada_si_acredita(codigo: str):
 @pytest.mark.parametrize(
     "codigo",
     [
+        "assert (validar(2), True)[1:]",
+        "assert [*[validar(2)]]",
+        "assert bool([validar(2)])",
+        "assert len([validar(2)]) == 1",
+        "assert any([True, validar(2)])",
+        "assert sorted([validar(2)])",
+        "assert list([validar(2)])",
+        "assert tuple([validar(2)])",
+        "assert set([validar(2)])",
+    ],
+)
+def test_assert_sobre_contenedor_no_acredita(codigo: str):
+    """La verdad del assert no depende del resultado de la llamada."""
+    assert _evidencia(codigo) is False
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert all([validar(2)])",
+        "assert validar(2) == 4",
+        "assert validar(2) is not None",
+        "assert str(validar(2)) == '4'",
+    ],
+)
+def test_assert_que_si_depende_del_resultado_acredita(codigo: str):
+    """Si la verdad depende del valor real de la llamada, si acredita."""
+    assert _evidencia(codigo) is True
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
         "import pytest\nwith pytest.raises(ValueError):\n    validar(2)\n    raise ValueError('x')",
         "import pytest\nwith pytest.raises(ValueError):\n    validar(2)\n    raise ValueError",
         "import pytest\nwith pytest.raises(ValueError):\n    validar(2)\n    raise ValueError('x') from None",

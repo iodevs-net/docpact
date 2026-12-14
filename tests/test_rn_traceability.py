@@ -1343,6 +1343,59 @@ def otra_cosa(valor):
 """,
         )
 
+    def _proyecto_con_call_chain(self, project: Path) -> None:
+        """El simbolo ejercitado USA de verdad a la funcion declarada."""
+        _write_file(
+            project / "src" / "servicios" / "notificaciones.py",
+            """
+def crear_notificacion(texto):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return texto
+
+
+def _reexporta():
+    from servicios.ayuda import otra_cosa
+    return otra_cosa
+""",
+        )
+        _write_file(
+            project / "src" / "servicios" / "ayuda.py",
+            """
+from servicios.notificaciones import crear_notificacion
+
+
+def otra_cosa(valor):
+    return crear_notificacion(valor)
+""",
+        )
+
+    def _proyecto_con_unidad_que_usa(self, project: Path) -> None:
+        """La funcion declarada INVOCA al simbolo ejercitado."""
+        _write_file(
+            project / "src" / "servicios" / "notificaciones.py",
+            """
+from servicios.ayuda import otra_cosa
+
+
+def crear_notificacion(texto):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return otra_cosa(texto)
+""",
+        )
+        _write_file(
+            project / "src" / "servicios" / "ayuda.py",
+            """
+def otra_cosa(valor):
+    return valor
+""",
+        )
+
     def test_simbolo_cualquiera_del_paquete_no_es_full(self, project: Path) -> None:
         """'from servicios.ayuda import otra_cosa' no acredita la RN declarada."""
         self._proyecto_con_paquete(project)
@@ -1367,8 +1420,8 @@ def otra_cosa(valor):
         )
         assert _estado(project) == "PARTIAL"
 
-    def test_dependencia_real_con_el_archivo_declarado_es_full(self, project: Path) -> None:
-        """El archivo declarado importa el modulo del simbolo ejercitado: FULL."""
+    def test_import_sin_call_chain_no_es_full(self, project: Path) -> None:
+        """Importar el simbolo no basta: la unidad declarada debe usarlo."""
         self._proyecto_con_paquete(project)
         _write_file(
             project / "src" / "servicios" / "notificaciones.py",
@@ -1387,29 +1440,39 @@ def crear_notificacion(texto):
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
             "from servicios.ayuda import otra_cosa\n\n\n"
+            "def test_ajena():\n"
+            '    """RN-001."""\n'
+            "    assert otra_cosa(1) == 1\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_call_chain_desde_el_simbolo_es_full(self, project: Path) -> None:
+        """El simbolo ejercitado usa de verdad a la funcion declarada: FULL."""
+        self._proyecto_con_call_chain(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from servicios.ayuda import otra_cosa\n\n\n"
             "def test_real():\n"
             '    """RN-001."""\n'
             "    assert otra_cosa(1) == 1\n",
         )
         assert _estado(project) == "FULL"
 
-    def test_trivial_y_vinculada_por_dependencia_es_full(self, project: Path) -> None:
-        """Un test trivial no impide FULL si hay otro vinculado de verdad."""
-        self._proyecto_con_paquete(project)
+    def test_call_chain_hacia_el_simbolo_es_full(self, project: Path) -> None:
+        """La funcion declarada invoca al simbolo ejercitado: FULL."""
+        self._proyecto_con_unidad_que_usa(project)
         _write_file(
-            project / "src" / "servicios" / "notificaciones.py",
-            """
-from servicios.ayuda import otra_cosa
-
-
-def crear_notificacion(texto):
-    '''
-    CONTRATO:
-    rn: [RN-001]
-    '''
-    return texto
-""",
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from servicios.ayuda import otra_cosa\n\n\n"
+            "def test_real():\n"
+            '    """RN-001."""\n'
+            "    assert otra_cosa(1) == 1\n",
         )
+        assert _estado(project) == "FULL"
+
+    def test_trivial_y_vinculada_por_call_chain_es_full(self, project: Path) -> None:
+        """Un test trivial no impide FULL si hay otro vinculado de verdad."""
+        self._proyecto_con_call_chain(project)
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
             "from servicios.ayuda import otra_cosa\n\n\n"
@@ -1421,11 +1484,103 @@ def crear_notificacion(texto):
         )
         assert _estado(project) == "FULL"
 
+# ─── DP10-v2 fix v4: shadowing ──────────────────────────────────────────────
+
+
+class TestSinShadowing:
+    """Un stub local con el nombre de la unidad NO acredita la RN."""
+
+    def _proyecto(self, project: Path) -> None:
+        """RN-001 declarada en 'validar' (src/app.py)."""
+        _write_file(
+            project / "src" / "app.py",
+            """
+def validar(valor):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return valor * 2
+""",
+        )
+
+    def test_stub_local_sin_import_no_es_full(self, project: Path) -> None:
+        """Un stub local, sin importar la app, no acredita la RN."""
+        self._proyecto(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "def test_x():\n"
+            "    def validar(valor):\n"
+            "        return valor * 2\n"
+            "    assert validar(2) == 4\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_stub_local_con_import_no_es_full(self, project: Path) -> None:
+        """El stub local tapa al import: el test nunca toco la unidad real."""
+        self._proyecto(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_x():\n"
+            "    def validar(valor):\n"
+            "        return valor * 2\n"
+            "    assert validar(2) == 4\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_stub_local_a_nivel_de_modulo_no_es_full(self, project: Path) -> None:
+        """Un stub a nivel de modulo del archivo de prueba tampoco acredita."""
+        self._proyecto(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "def validar(valor):\n"
+            "    return valor * 2\n\n\n"
+            "def test_x():\n"
+            "    assert validar(2) == 4\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_import_real_si_es_full(self, project: Path) -> None:
+        """Sin shadowing, el import real de la unidad si acredita."""
+        self._proyecto(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_x():\n"
+            "    assert validar(2) == 4\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_import_con_alias_si_es_full(self, project: Path) -> None:
+        """El alias resuelve a la unidad: 'from app import validar as v'."""
+        self._proyecto(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar as v\n\n\n"
+            "def test_x():\n"
+            "    assert v(2) == 4\n",
+        )
+        assert _estado(project) == "FULL"
+
+
+# ─── DP10-v2 fix v4: assert con valor efectivo constante ─────────────────────
+
+
+class TestAssertConValorEfectivoConstante:
+    """Un assert cuyo valor efectivo no depende del resultado no acredita."""
+
     @pytest.mark.parametrize(
         "cuerpo",
         [
             "assert (validar(2), True)[1]",
             "assert [validar(2), 'ok'][1] == 'ok'",
+            "assert (validar(2), True)[1:]",
+            "assert [*[validar(2)]]",
+            "assert bool([validar(2)])",
+            "assert len([validar(2)]) == 1",
+            "assert any([True, validar(2)])",
+            "assert sorted([validar(2)])",
         ],
     )
     def test_assert_con_valor_efectivo_constante_es_partial(

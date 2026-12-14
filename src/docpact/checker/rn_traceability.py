@@ -628,14 +628,52 @@ def _es_archivo_de_ancla(ruta: str) -> bool:
     return any(marca in ubicacion for marca in _MARCAS_DE_ANCLA)
 
 
+def _simbolo_resuelto(prueba: AnalisisPrueba, simbolo: str) -> str:
+    """Nombre original del simbolo (resuelve el alias: 'v' -> 'validar')."""
+    return prueba.alias_originales.get(simbolo, simbolo)
+
+
+def _resuelve_a_unidad(
+    prueba: AnalisisPrueba,
+    simbolo: str,
+    modulo: str,
+    unidad: _UnidadDeclarada,
+) -> bool:
+    """True si el simbolo que usa la prueba RESUELVE a la unidad declarada.
+
+    Un nombre solo cuenta si resuelve a lo declarado: por import real (con o
+    sin alias) desde un modulo declarado. Los nombres definidos localmente
+    (stub, parametro, asignacion) TAPAN al import: nunca cuentan.
+    """
+    if simbolo in prueba.nombres_locales:
+        return False
+    original = _simbolo_resuelto(prueba, simbolo)
+    if modulo in unidad.modules:
+        funciones = unidad.funciones_de(modulo)
+        if not funciones:
+            return True
+        return simbolo in funciones or original in funciones
+    if _es_del_paquete_declarado(modulo, unidad):
+        return simbolo in unidad.functions or original in unidad.functions
+    return False
+
+
 def _invoca_funcion_declarada(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
-    """True si la prueba invoca o referencia una funcion declarada."""
-    if prueba.simbolos_llamados & unidad.functions:
-        return True
+    """True si la prueba invoca una funcion declarada que resuelve a la unidad.
+
+    Un nombre local con el mismo nombre que la funcion declarada NO cuenta:
+    el stub tapa al import y el test nunca toco la unidad real.
+    """
+    for simbolo, modulo in prueba.importaciones:
+        if _resuelve_a_unidad(prueba, simbolo, modulo, unidad):
+            return True
     for cadena in prueba.cadenas_llamadas:
-        for funcion in unidad.functions:
-            if cadena == funcion or cadena.endswith("." + funcion):
-                return True
+        modulo, _, atributo = cadena.rpartition(".")
+        if not modulo or modulo not in unidad.modules:
+            continue
+        funciones = unidad.funciones_de(modulo)
+        if not funciones or atributo in funciones:
+            return True
     return False
 
 
@@ -647,10 +685,14 @@ def _importa_modulo_declarado(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) 
     porque el test nunca toco la unidad declarada.
     """
     for simbolo, modulo in prueba.importaciones:
+        if simbolo in prueba.nombres_locales:
+            continue
         if modulo not in unidad.modules:
             continue
         funciones = unidad.funciones_de(modulo)
-        if not funciones or simbolo in funciones:
+        if not funciones:
+            return True
+        if simbolo in funciones or _simbolo_resuelto(prueba, simbolo) in funciones:
             return True
     return False
 
@@ -706,19 +748,36 @@ def _vinculo_por_dependencia_real(
     if not unidad.functions and not unidad.files:
         return False
     indice = _indice_del_proyecto(project_root)
-    declarados = _archivos_declarados(unidad, project_root)
+    if indice is None:
+        return False
+    declarados: list[str] = []
+    for ruta in _archivos_declarados(unidad, project_root):
+        declarados.extend(indice.archivos_de_ruta(ruta))
+    nombres_declarados = set(unidad.functions)
     for simbolo, modulo in prueba.importaciones:
-        if simbolo in unidad.functions and _es_del_paquete_declarado(modulo, unidad):
-            return True
-        if indice is None:
+        if simbolo in prueba.nombres_locales:
             continue
+        if simbolo not in prueba.simbolos_llamados:
+            continue
+        if simbolo in nombres_declarados and _es_del_paquete_declarado(modulo, unidad):
+            return True
         definidor = indice.definidor_de(simbolo, modulo)
         if definidor is None:
             continue
         modulos_del_definidor = indice.modulos_del_definidor(definidor)
-        for archivo in declarados:
-            if indice.depende_de(archivo, modulos_del_definidor):
-                return True
+        vinculados = [
+            archivo
+            for archivo in declarados
+            if indice.depende_de(archivo, modulos_del_definidor)
+        ]
+        if not vinculados:
+            continue
+        # El simbolo ejercitado usa de verdad a la unidad declarada.
+        if indice.invoca_en_transito(definidor, simbolo, nombres_declarados):
+            return True
+        # O la unidad declarada (el archivo que la implementa) lo invoca.
+        if any(indice.alcanza_simbolo(archivo, simbolo) for archivo in vinculados):
+            return True
     return False
 
 

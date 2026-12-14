@@ -18,11 +18,17 @@ import operator
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from docpact.checker.rn_eval import (
+    Opa,
+    Valor,
+    assert_depende_del_resultado,
+    evaluar_expresion,
+)
 from docpact.models.contrato import ErrorParser
 
 
@@ -204,6 +210,8 @@ class AnalisisPrueba:
     importaciones: tuple[tuple[str, str], ...] = ()
     referencias_archivo: frozenset[str] = frozenset()
     atributos_usados: frozenset[str] = frozenset()
+    nombres_locales: frozenset[str] = frozenset()
+    alias_originales: Mapping[str, str] = field(default_factory=dict)
 
 
 # ── Utilidades AST ──────────────────────────────────────────────────────────
@@ -530,6 +538,8 @@ class _Contexto:
     cadenas: set[str] = field(default_factory=set)
     definiciones_locales: dict[str, ast.AST] = field(default_factory=dict)
     analizadas: set[str] = field(default_factory=set)
+    simbolos: dict[str, Valor] = field(default_factory=dict)
+    nombres_locales: set[str] = field(default_factory=set)
 
 
 def _es_terminador(node: ast.Call) -> str:
@@ -732,13 +742,22 @@ def _registrar_llamadas_de_expresion(node: ast.AST, ctx: _Contexto) -> None:
 
 
 def _registrar_assert(stmt: ast.Assert, ctx: _Contexto) -> None:
-    """Registra un assert como evidencia real cuando corresponde."""
+    """Registra un assert como evidencia real cuando corresponde.
+
+    Un assert acredita solo si su VERDAD depende del resultado de la unidad
+    bajo prueba. La evaluacion diferencial (rn_eval) decide eso: si la verdad
+    se puede determinar sin el valor real de la llamada, el assert es un
+    placebo y no acredita nada.
+    """
     test = stmt.test
     _registrar_llamadas_de_expresion(test, ctx)
     if isinstance(test, ast.Constant):
         # 'assert False', 'assert None' o 'assert 0' nunca acreditan una RN.
         return
     if _es_assert_trivial(stmt, frozenset(ctx.const_locals)):
+        return
+    if not assert_depende_del_resultado(test, ctx.simbolos):
+        # La verdad no depende del resultado de la llamada: es un placebo.
         return
     ctx.evidencia = True
 
@@ -797,7 +816,11 @@ def _analizar_definicion_local(nombre: str, ctx: _Contexto) -> None:
     if nodo is None or not isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return
     ctx.analizadas.add(nombre)
-    hijo = _Contexto(definiciones_locales=ctx.definiciones_locales)
+    hijo = _Contexto(
+        definiciones_locales=ctx.definiciones_locales,
+        simbolos=ctx.simbolos,
+        nombres_locales=ctx.nombres_locales,
+    )
     _procesar_bloque(nodo.body, hijo)
     ctx.evidencia = ctx.evidencia or hijo.evidencia
     ctx.llamadas |= hijo.llamadas
@@ -811,12 +834,18 @@ def _procesar_asignacion(
 ) -> None:
     """Actualiza las constantes locales segun el valor asignado."""
     constante = value is not None and _es_expresion_constante(value, ctx.const_locals)
+    simbolo = evaluar_expresion(value, ctx.simbolos) if value is not None else None
     for target in targets:
         for nombre in _nombres_objetivo(target):
+            ctx.nombres_locales.add(nombre)
             if constante:
                 ctx.const_locals.add(nombre)
             else:
                 ctx.const_locals.discard(nombre)
+            if simbolo is not None:
+                ctx.simbolos[nombre] = simbolo
+            else:
+                ctx.simbolos.pop(nombre, None)
     if value is not None:
         _procesar_expresion(value, ctx)
 
@@ -878,6 +907,8 @@ def _procesar_try(stmt: ast.Try, ctx: _Contexto) -> bool:
     hijo = _Contexto(
         const_locals=ctx.const_locals,
         definiciones_locales=ctx.definiciones_locales,
+        simbolos=ctx.simbolos,
+        nombres_locales=ctx.nombres_locales,
     )
     cuerpo_termina = _procesar_bloque(stmt.body, hijo)
     for handler in stmt.handlers:
@@ -945,6 +976,44 @@ def _procesar_bloque(stmts: list[ast.stmt], ctx: _Contexto) -> bool:
     return False
 
 
+def _argumentos_de(
+    nodo: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+) -> list[str]:
+    """Nombres de los parametros de una funcion o de un lambda."""
+    argumentos = nodo.args
+    nombres = [arg.arg for arg in argumentos.posonlyargs]
+    nombres += [arg.arg for arg in argumentos.args]
+    nombres += [arg.arg for arg in argumentos.kwonlyargs]
+    if argumentos.vararg is not None:
+        nombres.append(argumentos.vararg.arg)
+    if argumentos.kwarg is not None:
+        nombres.append(argumentos.kwarg.arg)
+    return nombres
+
+
+def _nombres_locales_de(nodo: ast.AST) -> set[str]:
+    """Nombres ligados localmente dentro de la funcion de prueba.
+
+    Un nombre definido localmente (parametro, asignacion, def, clase, lambda,
+    comprehension, for/with/except) TAPA cualquier simbolo importado: jamas
+    puede contar como la unidad declarada. Un import NO tapa: es una
+    resolucion real del simbolo.
+    """
+    nombres: set[str] = set()
+    if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        nombres.update(_argumentos_de(nodo))
+    for sub in ast.walk(nodo):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            nombres.add(sub.id)
+        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            nombres.add(sub.name)
+        elif isinstance(sub, ast.Lambda):
+            nombres.update(_argumentos_de(sub))
+        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+            nombres.add(sub.name)
+    return nombres
+
+
 def _analizar_funcion(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
     class_node: ast.ClassDef | None = None,
@@ -954,6 +1023,9 @@ def _analizar_funcion(
     if _esta_omitida(func_node, class_node):
         ctx.terminador = "omitida"
         return ctx
+    ctx.nombres_locales = _nombres_locales_de(func_node)
+    # Los parametros son valores desconocidos: pueden ser None.
+    ctx.simbolos = {nombre: Opa(existe=False) for nombre in _argumentos_de(func_node)}
     _procesar_bloque(func_node.body, ctx)
     return ctx
 
@@ -1031,6 +1103,21 @@ def _importaciones(tree: ast.Module) -> dict[str, str]:
             for alias in nodo.names:
                 nombre = alias.asname or alias.name
                 mapa[nombre] = modulo
+    return mapa
+
+
+def _alias_originales(tree: ast.Module) -> dict[str, str]:
+    """Mapa alias -> simbolo original importado ('validar as v' -> 'validar')."""
+    mapa: dict[str, str] = {}
+    for nodo in ast.walk(tree):
+        if isinstance(nodo, ast.Import):
+            for alias in nodo.names:
+                nombre = alias.asname or alias.name.split(".")[0]
+                mapa[nombre] = alias.name.split(".")[-1]
+        elif isinstance(nodo, ast.ImportFrom):
+            for alias in nodo.names:
+                nombre = alias.asname or alias.name
+                mapa[nombre] = alias.name
     return mapa
 
 
@@ -1115,6 +1202,7 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
         return []
 
     importaciones = _importaciones(tree)
+    alias_originales = _alias_originales(tree)
     helpers = _funciones_de_modulo(tree)
     cache_helpers: dict[str, _Contexto] = {}
     analisis: list[AnalisisPrueba] = []
@@ -1139,6 +1227,11 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
             or simbolo in referencias
             or any(cadena.startswith(simbolo + ".") for cadena in referencias)
         )
+        aliases = {
+            simbolo: alias_originales[simbolo]
+            for simbolo, _ in usadas
+            if simbolo in alias_originales and alias_originales[simbolo] != simbolo
+        }
         if ctx.terminador == "omitida":
             motivo = "omitida por decorador de skip/xfail"
         elif ctx.evidencia:
@@ -1160,6 +1253,8 @@ def analizar_archivo_de_pruebas(source: str) -> list[AnalisisPrueba]:
                 importaciones=usadas,
                 referencias_archivo=_referencias_de_archivo(nodo),
                 atributos_usados=atributos_conocidas,
+                nombres_locales=frozenset(ctx.nombres_locales),
+                alias_originales=aliases,
             )
         )
     return analisis
