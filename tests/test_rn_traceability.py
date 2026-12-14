@@ -1315,3 +1315,141 @@ def make_auth_client(user):
             "    assert resp == 200\n",
         )
         assert _estado(project) == "FULL"
+
+# ─── DP10-v2 fix v3: el vinculo exige dependencia real ───────────────────────
+
+
+class TestVinculoPorDependenciaReal:
+    """Importar cualquier simbolo del paquete NO acredita la RN declarada."""
+
+    def _proyecto_con_paquete(self, project: Path) -> None:
+        """RN-001 declarada en 'crear_notificacion' (src/servicios/notificaciones.py)."""
+        _write_file(
+            project / "src" / "servicios" / "notificaciones.py",
+            """
+def crear_notificacion(texto):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return texto
+""",
+        )
+        _write_file(
+            project / "src" / "servicios" / "ayuda.py",
+            """
+def otra_cosa(valor):
+    return valor
+""",
+        )
+
+    def test_simbolo_cualquiera_del_paquete_no_es_full(self, project: Path) -> None:
+        """'from servicios.ayuda import otra_cosa' no acredita la RN declarada."""
+        self._proyecto_con_paquete(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from servicios.ayuda import otra_cosa\n\n\n"
+            "def test_ajena():\n"
+            '    """RN-001."""\n'
+            "    assert otra_cosa(1) == 2\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_import_del_modulo_del_paquete_no_es_full(self, project: Path) -> None:
+        """'import servicios; servicios.ayuda.otra_cosa(1)' tampoco acredita."""
+        self._proyecto_con_paquete(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import servicios\n\n\n"
+            "def test_ajena():\n"
+            '    """RN-001."""\n'
+            "    assert servicios.ayuda.otra_cosa(1) == 2\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_dependencia_real_con_el_archivo_declarado_es_full(self, project: Path) -> None:
+        """El archivo declarado importa el modulo del simbolo ejercitado: FULL."""
+        self._proyecto_con_paquete(project)
+        _write_file(
+            project / "src" / "servicios" / "notificaciones.py",
+            """
+from servicios.ayuda import otra_cosa
+
+
+def crear_notificacion(texto):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return texto
+""",
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from servicios.ayuda import otra_cosa\n\n\n"
+            "def test_real():\n"
+            '    """RN-001."""\n'
+            "    assert otra_cosa(1) == 1\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_trivial_y_vinculada_por_dependencia_es_full(self, project: Path) -> None:
+        """Un test trivial no impide FULL si hay otro vinculado de verdad."""
+        self._proyecto_con_paquete(project)
+        _write_file(
+            project / "src" / "servicios" / "notificaciones.py",
+            """
+from servicios.ayuda import otra_cosa
+
+
+def crear_notificacion(texto):
+    '''
+    CONTRATO:
+    rn: [RN-001]
+    '''
+    return texto
+""",
+        )
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from servicios.ayuda import otra_cosa\n\n\n"
+            "def test_inutil():\n"
+            "    assert True\n\n\n"
+            "def test_real():\n"
+            '    """RN-001."""\n'
+            "    assert otra_cosa(1) == 1\n",
+        )
+        assert _estado(project) == "FULL"
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "assert (validar(2), True)[1]",
+            "assert [validar(2), 'ok'][1] == 'ok'",
+        ],
+    )
+    def test_assert_con_valor_efectivo_constante_es_partial(
+        self, project: Path, cuerpo: str
+    ) -> None:
+        """Un assert cuyo valor efectivo es constante no acredita la RN."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import pytest\n\nfrom app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_raises_con_raise_manual_es_partial(self, project: Path) -> None:
+        """Un raise manual de la excepcion esperada tautologiza el bloque."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import pytest\n\nfrom app import validar\n\n\n"
+            "def test_algo():\n"
+            "    with pytest.raises(ValueError):\n"
+            "        validar(2)\n"
+            "        raise ValueError('x')\n",
+        )
+        assert _estado(project) == "PARTIAL"
+

@@ -472,3 +472,46 @@ def test_analizar_archivo_de_pruebas_reporta_simbolos_y_rns():
     assert "validar" in prueba.simbolos_llamados
     assert ("validar", "app") in prueba.importaciones
     assert "RN-001" in prueba.rn_refs
+
+# ── Contrapruebas DP10-v2 fix v3: subscript constante y raise tautologico ───
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert (validar(2), True)[1]",
+        "assert (validar(2), 'ok')[1] == 'ok'",
+        "assert [validar(2), 'ok'][1] == 'ok'",
+        "assert {'a': True, 'b': validar(2)}['a']",
+    ],
+)
+def test_subscript_que_selecciona_constante_no_acredita(codigo: str):
+    """Un subscript que elige una constante nunca puede fallar: no acredita."""
+    assert _evidencia(codigo) is False
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "assert (validar(2), 'ok')[0] == 2",
+        "assert [validar(2), 'ok'][0] == 2",
+        "assert {'a': validar(2)}['a'] == 2",
+    ],
+)
+def test_subscript_que_selecciona_una_llamada_si_acredita(codigo: str):
+    """Si el elemento elegido depende de una llamada real, si acredita."""
+    assert _evidencia(codigo) is True
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        "import pytest\nwith pytest.raises(ValueError):\n    validar(2)\n    raise ValueError('x')",
+        "import pytest\nwith pytest.raises(ValueError):\n    validar(2)\n    raise ValueError",
+        "import pytest\nwith pytest.raises(ValueError):\n    validar(2)\n    raise ValueError('x') from None",
+    ],
+)
+def test_raise_manual_dentro_de_raises_no_acredita(codigo: str):
+    """Un raise manual de la excepcion esperada tautologiza el bloque."""
+    assert _evidencia(codigo) is False
+

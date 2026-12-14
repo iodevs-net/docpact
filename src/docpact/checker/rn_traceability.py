@@ -28,6 +28,7 @@ import re
 import tokenize
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from docpact.checker.rn_registry import (
@@ -41,6 +42,12 @@ from docpact.checker.rn_test_checker import (
     analizar_archivo_de_pruebas,
     es_funcion_de_prueba_trivial,
     tiene_verificacion_real,
+)
+from docpact.checker.rn_vinculo import (
+    IndiceProyecto,
+    construir_indice,
+    modulos_de_ruta,
+    paquete_de_ruta,
 )
 
 # Directorios que nunca se escanean (ruido, dependencias, artefactos).
@@ -65,12 +72,6 @@ _TEST_FILE_PATTERN = re.compile(r"^test_rn_(.+)\.py$")
 
 # Referencias a RNs dentro de un archivo (comentarios, docstrings, codigo).
 _RN_REFERENCE_PATTERN = re.compile(r"RN-[\w-]+")
-
-# Prefijos de carpeta que no forman parte del nombre del modulo.
-_PREFIJOS_GENERICOS = frozenset({"src", "lib"})
-
-# Contenedores genericos: su raiz no identifica un paquete del proyecto.
-_CONTENEDORES_GENERICOS = frozenset({"src", "tests", "lib", "pkg"})
 
 # Metodos HTTP que delatan una peticion a la aplicacion.
 _METODOS_HTTP = frozenset({"delete", "get", "head", "options", "patch", "post", "put"})
@@ -536,32 +537,6 @@ class _UnidadDeclarada:
         return frozenset()
 
 
-def _modulos_de_ruta(ruta: PurePosixPath) -> set[str]:
-    """Modulos que representa un archivo ('src/app.py' -> 'app')."""
-    partes = [parte for parte in ruta.parts if parte not in (".", "")]
-    while partes and partes[0] in _PREFIJOS_GENERICOS:
-        partes.pop(0)
-    if not partes:
-        return set()
-    modulos = {ruta.stem}
-    if len(partes) > 1:
-        modulos.add(".".join(partes[:-1] + [ruta.stem]))
-    return modulos
-
-
-def _paquete_de_ruta(ruta: PurePosixPath) -> str:
-    """Paquete raiz de un archivo ('' si no es un paquete del proyecto)."""
-    partes = [parte for parte in ruta.parts if parte not in (".", "")]
-    while partes and partes[0] in _PREFIJOS_GENERICOS:
-        partes.pop(0)
-    if len(partes) < 2:
-        return ""
-    raiz = partes[0]
-    if raiz in _CONTENEDORES_GENERICOS:
-        return ""
-    return raiz
-
-
 def _unidad_declarada(declarations: list[dict]) -> _UnidadDeclarada:
     """Extrae de las declaraciones los simbolos y archivos de la RN.
 
@@ -592,11 +567,11 @@ def _unidad_declarada(declarations: list[dict]) -> _UnidadDeclarada:
         files.add(ruta.as_posix())
         files.add(ruta.name)
 
-        modulos_de_archivo = _modulos_de_ruta(ruta)
+        modulos_de_archivo = modulos_de_ruta(ruta)
         if not modulos_de_archivo:
             continue
         modules |= modulos_de_archivo
-        paquete = _paquete_de_ruta(ruta)
+        paquete = paquete_de_ruta(ruta)
         if paquete:
             packages.add(paquete)
         if funcion and not funcion.startswith("__"):
@@ -680,11 +655,69 @@ def _importa_modulo_declarado(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) 
     return False
 
 
-def _importa_paquete_declarado(prueba: AnalisisPrueba, unidad: _UnidadDeclarada) -> bool:
-    """True si la prueba importa de un modulo del paquete declarado."""
-    for _simbolo, modulo in prueba.importaciones:
-        for paquete in unidad.packages:
-            if modulo == paquete or modulo.startswith(paquete + "."):
+@lru_cache(maxsize=4)
+def _indice_del_proyecto(project_root: Path | None) -> IndiceProyecto | None:
+    """Indice de dependencias del proyecto (cacheado por raiz)."""
+    if project_root is None:
+        return None
+    return construir_indice(project_root)
+
+
+def _es_del_paquete_declarado(modulo: str, unidad: _UnidadDeclarada) -> bool:
+    """True si el modulo pertenece al paquete o a los modulos declarados."""
+    if modulo in unidad.modules:
+        return True
+    for paquete in unidad.packages:
+        if modulo == paquete or modulo.startswith(paquete + "."):
+            return True
+    return False
+
+
+def _archivos_declarados(unidad: _UnidadDeclarada, project_root: Path | None) -> list[str]:
+    """Rutas de los archivos declarados que existen en el proyecto."""
+    rutas: list[str] = []
+    for ruta in sorted(unidad.files):
+        if "/" in ruta:
+            rutas.append(ruta)
+            continue
+        if project_root is not None and (project_root / ruta).is_file():
+            rutas.append(ruta)
+    return rutas
+
+
+def _vinculo_por_dependencia_real(
+    prueba: AnalisisPrueba,
+    unidad: _UnidadDeclarada,
+    project_root: Path | None = None,
+) -> bool:
+    """True si lo ejercido por la prueba depende de lo declarado para la RN.
+
+    Importar CUALQUIER simbolo del paquete no acredita la RN. El simbolo
+    importado y ejercido por la prueba tiene que estar relacionado con lo
+    declarado de forma REAL:
+
+    a) es una funcion declarada con esa RN (y viene del paquete declarado); o
+    b) vive en un archivo del proyecto del que depende un archivo declarado
+       para la RN: ese archivo lo importa (tambien con un import inline).
+
+    La relacion (b) es visible en el codigo, no en una mencion textual ni en
+    la simple pertenencia a un paquete.
+    """
+    if not unidad.functions and not unidad.files:
+        return False
+    indice = _indice_del_proyecto(project_root)
+    declarados = _archivos_declarados(unidad, project_root)
+    for simbolo, modulo in prueba.importaciones:
+        if simbolo in unidad.functions and _es_del_paquete_declarado(modulo, unidad):
+            return True
+        if indice is None:
+            continue
+        definidor = indice.definidor_de(simbolo, modulo)
+        if definidor is None:
+            continue
+        modulos_del_definidor = indice.modulos_del_definidor(definidor)
+        for archivo in declarados:
+            if indice.depende_de(archivo, modulos_del_definidor):
                 return True
     return False
 
@@ -808,7 +841,10 @@ def _tiene_vinculo(
     acreditar esta con reglas laxas. Si no etiqueta otras RNs, tambien
     cuentan:
 
-    e) importar de un modulo del paquete declarado (patron Django);
+    e) importar de un modulo del paquete declarado (patron Django). El
+       simbolo importado y ejercido tiene que ser el declarado con esa RN, o
+       vivir en un modulo del que depende un archivo declarado para la RN
+       (dependencia real visible en el codigo, no pertenencia a un paquete);
     f) ser una integracion de la aplicacion (cliente HTTP/CLI + ancla).
     """
     if _invoca_funcion_declarada(prueba, unidad):
@@ -823,7 +859,7 @@ def _tiene_vinculo(
         return True
     if _nombra_otras_rns(prueba, rn_id):
         return False
-    return _importa_paquete_declarado(prueba, unidad)
+    return _vinculo_por_dependencia_real(prueba, unidad, project_root)
 
 
 def _is_test_trivial(source: str, function_name: str) -> bool:

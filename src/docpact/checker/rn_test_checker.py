@@ -373,11 +373,30 @@ def _valor_estatico(
         rama = node.body if bool(condicion) else node.orelse
         return _valor_estatico(rama, const_locals)
     if isinstance(node, ast.Subscript):
-        ok_valor, valor = _valor_estatico(node.value, const_locals)
         ok_indice, indice = _valor_estatico(node.slice, const_locals)
-        if not (ok_valor and ok_indice):
+        if not ok_indice or indice is _DESCONOCIDO:
             return False, None
-        if valor is _DESCONOCIDO or indice is _DESCONOCIDO:
+        # La verdad de un subscript puede estar en el elemento que selecciona:
+        # '(validar(2), True)[1]' vale True aunque el contenedor tenga llamadas.
+        if isinstance(node.value, (ast.Tuple, ast.List)) and isinstance(indice, int):
+            elementos = node.value.elts
+            if not isinstance(indice, bool) and -len(elementos) <= indice < len(elementos):
+                ok_sel, valor_sel = _valor_estatico(elementos[indice], const_locals)
+                if ok_sel and valor_sel is not _DESCONOCIDO:
+                    return True, valor_sel
+        if isinstance(node.value, ast.Dict):
+            for clave, valor_node in zip(node.value.keys, node.value.values):
+                if clave is None:
+                    continue
+                ok_clave, valor_clave = _valor_estatico(clave, const_locals)
+                if ok_clave and valor_clave == indice:
+                    ok_sel, valor_sel = _valor_estatico(valor_node, const_locals)
+                    if ok_sel and valor_sel is not _DESCONOCIDO:
+                        return True, valor_sel
+        ok_valor, valor = _valor_estatico(node.value, const_locals)
+        if not ok_valor:
+            return False, None
+        if valor is _DESCONOCIDO:
             return True, _DESCONOCIDO
         try:
             return True, valor[indice]
@@ -538,8 +557,14 @@ def _bloque_raises_tautologico(body: list[ast.stmt]) -> bool:
     """True si el bloque de un raises/warns no hace nada verificable.
 
     Un bloque vacio, con 'pass' o cuyo unico efecto es un 'raise' directo
-    (sin llamar codigo del proyecto) es tautologico.
+    (sin llamar codigo del proyecto) es tautologico. Tambien lo es un bloque
+    que contiene un 'raise' manual: la excepcion la produce el propio test y
+    no el codigo bajo prueba, aunque haya llamadas antes del raise.
     """
+    for stmt in body:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Raise):
+                return True
     for stmt in body:
         if isinstance(stmt, ast.Assert):
             return False
