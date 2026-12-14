@@ -107,13 +107,14 @@ def _entradas_catalogo(datos: object) -> dict[str, object]:
     return {str(k): v for k, v in datos.items()}
 
 
-def cargar_catalogo(project_root: str | Path) -> dict[str, dict]:
-    """Carga el catalogo explicito de reglas de negocio del proyecto.
+def cargar_catalogo_detalle(project_root: str | Path) -> tuple[dict[str, dict], str]:
+    """Carga el catalogo explicito devolviendo (catalogo, error).
 
     Busca '.agents/registry/rules.json' (relativo a project_root) y devuelve
     {RN_ID: {code, domain, description, files, test_file, has_test, status,
-    keywords}}. Si el catalogo no existe queda vacio; si existe pero es
-    ilegible se registra un warning y se devuelve vacio (nunca se inventa).
+    keywords}}. Si el catalogo no existe queda vacio y sin error. Si existe
+    pero es ilegible o corrupto devuelve ({}, motivo) con el motivo concreto:
+    el problema se expone al consumidor en vez de quedar solo en el log.
     """
     root = Path(project_root)
     for rel in CATALOG_PATHS:
@@ -123,14 +124,25 @@ def cargar_catalogo(project_root: str | Path) -> dict[str, dict]:
         datos, error = _read_json_file(path)
         if error:
             logger.warning("Catalogo de RNs ilegible en %s: %s", path, error)
-            return {}
+            return {}, f"{rel}: {error}"
         entradas = _entradas_catalogo(datos)
         catalogo: dict[str, dict] = {}
         for rn_id, raw in entradas.items():
             catalogo[rn_id] = _normalizar_entrada_catalogo(rn_id, raw)
         logger.debug("Catalogo de RNs cargado desde %s: %d reglas", path, len(catalogo))
-        return catalogo
-    return {}
+        return catalogo, ""
+    return {}, ""
+
+
+def cargar_catalogo(project_root: str | Path) -> dict[str, dict]:
+    """Carga el catalogo explicito de reglas de negocio del proyecto.
+
+    Si el catalogo existe pero es ilegible se registra un warning y se
+    devuelve vacio (nunca se inventa). Usar cargar_catalogo_detalle cuando
+    el consumidor necesita el motivo del error.
+    """
+    catalogo, _error = cargar_catalogo_detalle(project_root)
+    return catalogo
 
 
 def catalogo_existe(project_root: str | Path) -> bool:

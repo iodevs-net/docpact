@@ -7,6 +7,7 @@ from pathlib import Path
 
 from docpact.checker.rn_registry import (
     cargar_catalogo,
+    cargar_catalogo_detalle,
     cargar_registro,
     catalogo_existe,
     es_rn_placeholder,
@@ -120,3 +121,32 @@ class TestPlaceholders:
         assert es_rn_placeholder("RN-XXX") is True
         assert es_rn_placeholder("RN-NO-APLICA") is True
         assert es_rn_placeholder("RN-001") is False
+
+
+class TestCargarCatalogoDetalle:
+    """El motivo de un catálogo ilegible queda disponible para el consumidor."""
+
+    def test_catalogo_corrupto_expone_el_motivo(self, tmp_path: Path) -> None:
+        """Un catálogo corrupto devuelve el motivo concreto, no un dict vacío."""
+        path = tmp_path / ".agents" / "registry" / "rules.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{ esto no es json", encoding="utf-8")
+
+        catalogo, error = cargar_catalogo_detalle(tmp_path)
+
+        assert catalogo == {}
+        assert "rules.json" in error
+        assert "JSON invalido" in error
+
+    def test_sin_catalogo_no_hay_error(self, tmp_path: Path) -> None:
+        """Sin catálogo no hay error: solo un catálogo vacío."""
+        catalogo, error = cargar_catalogo_detalle(tmp_path)
+        assert catalogo == {}
+        assert error == ""
+
+    def test_catalogo_valido_sin_error(self, tmp_path: Path) -> None:
+        """Un catálogo legible se carga sin error."""
+        _write_catalogo(tmp_path, {"RN-XYZ-001": {"must": "Regla"}})
+        catalogo, error = cargar_catalogo_detalle(tmp_path)
+        assert "RN-XYZ-001" in catalogo
+        assert error == ""

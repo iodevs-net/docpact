@@ -678,3 +678,36 @@ class TestCliVerifyRn:
         assert "RN-001" in captured.out
         assert "Motivo:" in captured.out
         assert "no hay patron configurado" in captured.out
+
+
+# ── Motivos concretos de configuración inválida ────────────────────────────
+
+
+class TestMotivosDeConfiguracion:
+    """Un motivo concreto debe llegar al resultado, no quedarse en el log."""
+
+    def test_catalogo_corrupto_expone_el_motivo(self, tmp_path: Path) -> None:
+        """Un catálogo ilegible aparece en el motivo del resultado."""
+        path = tmp_path / ".agents" / "registry" / "rules.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{ esto no es json", encoding="utf-8")
+
+        result = verify_rn("RN-99999", tmp_path)
+
+        assert result["status"] == "NO_PATTERN"
+        assert "rules.json" in result["reason"]
+        assert "JSON invalido" in result["reason"]
+
+    def test_rn_patterns_file_inexistente(self, tmp_path: Path) -> None:
+        """Un rn_patterns_file declarado y ausente -> NO_PATTERN sin heredar."""
+        (tmp_path / "docpact.toml").write_text(
+            '[docpact]\nrn_patterns_file = "reglas/patterns.json"\n',
+            encoding="utf-8",
+        )
+
+        result = verify_rn("RN-008", tmp_path)
+
+        assert result["status"] == "NO_PATTERN"
+        assert "reglas/patterns.json" in result["reason"]
+        assert result["pattern_source"] == ""
+        assert result["missing"] == []

@@ -10,6 +10,8 @@ import hashlib
 from pathlib import Path
 from typing import NamedTuple
 
+from docpact.checker.rn_test_checker import es_archivo_de_prueba_placeholder
+
 
 class DoctorCheck(NamedTuple):
     """Resultado de una verificación del doctor."""
@@ -132,7 +134,7 @@ def check_score(proyecto_root: Path, minimo: int = 90) -> DoctorCheck:
             f"Score {score} < {minimo}",
             "Corregir CONTRATOS para subir el score",
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - el doctor reporta cualquier fallo
         return DoctorCheck(
             "Score",
             False,
@@ -180,33 +182,19 @@ def check_rn_registry(proyecto_root: Path) -> DoctorCheck:
             "RN registry",
             False,
             f"RNs sin test: {', '.join(sin_test)}",
-            f"Crear tests/rn/test_rn_XXX.py para cada RN faltante",
+            "Crear tests/rn/test_rn_XXX.py para cada RN faltante",
         )
     return DoctorCheck("RN registry", True, f"{len(rn_ids)} RNs con test")
 
 
 def _es_test_placeholder(path: Path) -> bool:
-    """Detecta si un test es placeholder (sin asserts reales ni pytest.raises)."""
-    content = path.read_text()
-    lines = [l.strip() for l in content.split("\n")]
-    # Considerar pytest.raises como assert real
-    if "pytest.raises" in content:
-        return False
-    # Si tiene assert que no sea True/None trivial, no es placeholder
-    for line in lines:
-        if line.startswith("assert "):
-            # Saltar asserts triviales
-            stripped = line.replace("assert ", "").strip()
-            if stripped not in ("True", "False", "None", "is not None"):
-                return False
-    # Verificar que tenga al menos un test definido
-    has_tests = any(
-        l.startswith("def test_") or l.startswith("class Test") for l in lines
-    )
-    if not has_tests:
-        return True
-    # Si solo tiene asserts triviales, es placeholder
-    return True
+    """Detecta si un test es placeholder (sin verificacion real).
+
+    Reutiliza el motor SSOT de rn_test_checker: un test deja de ser
+    placeholder solo si contiene una verificacion real (no tautologica,
+    no inalcanzable y no omitida por skip/xfail).
+    """
+    return es_archivo_de_prueba_placeholder(path)
 
 
 def check_tests_placeholder(proyecto_root: Path) -> DoctorCheck:
@@ -254,7 +242,7 @@ def check_version(minima: str = "0.4.0") -> DoctorCheck:
             "Version docpact",
             ok,
             f"v{version} ({estado})",
-            f"Actualizar docpact: pip install --upgrade docpact" if not ok else "",
+            "Actualizar docpact: pip install --upgrade docpact" if not ok else "",
         )
     except (ValueError, AttributeError):
         return DoctorCheck("Version docpact", True, f"v{version}")
@@ -264,7 +252,7 @@ def check_fastembed() -> DoctorCheck:
     try:
         from fastembed import TextEmbedding
         # Intentar cargar el modelo que usa docpact
-        model = TextEmbedding(model_name="jinaai/jina-embeddings-v2-base-es")
+        _model = TextEmbedding(model_name="jinaai/jina-embeddings-v2-base-es")
         return DoctorCheck(
             "FastEmbed",
             True,
@@ -278,7 +266,7 @@ def check_fastembed() -> DoctorCheck:
             "No instalado — detección de conflictos usa keywords (menos precisa)",
             "Instalar: pip install fastembed",
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - el doctor reporta cualquier fallo
         return DoctorCheck(
             "FastEmbed",
             False,

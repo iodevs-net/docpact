@@ -36,7 +36,7 @@ import json
 import logging
 from pathlib import Path
 
-from docpact.checker.rn_registry import cargar_catalogo, catalogo_existe
+from docpact.checker.rn_registry import cargar_catalogo_detalle, catalogo_existe
 
 logger = logging.getLogger("docpact.verifier")
 
@@ -130,18 +130,21 @@ def _es_patron(spec: object) -> bool:
     )
 
 
-def _cargar_patrones(project_root: Path | None = None) -> tuple[dict[str, dict], str]:
-    """Carga los patrones RN del proyecto y la fuente de la que salieron.
+def _cargar_patrones(
+    project_root: Path | None = None,
+) -> tuple[dict[str, dict], str, str]:
+    """Carga los patrones RN del proyecto, su fuente y el error encontrado.
 
-    Devuelve (patrones, fuente) donde fuente es:
+    Devuelve (patrones, fuente, error) donde fuente es:
       'docpact.toml' | '.docpact/rn_patterns.json' | 'embebido' | ''
 
     '' significa que el proyecto declara su propio inventario de reglas
     (catálogo explícito) y por lo tanto no se heredan los patrones embebidos
-    de otro proyecto.
+    de otro proyecto. 'error' es el motivo concreto de una configuración
+    inválida (por ejemplo un rn_patterns_file declarado que no existe).
     """
     if project_root is None:
-        return dict(RN_PATTERNS), "embebido"
+        return dict(RN_PATTERNS), "embebido", ""
 
     root = Path(project_root)
     toml_data = _leer_toml(root)
@@ -158,10 +161,23 @@ def _cargar_patrones(project_root: Path | None = None) -> tuple[dict[str, dict],
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
                 logger.warning("No se pudo leer %s: %s", path, exc)
-            else:
-                return _parse_patterns_json(data), "docpact.toml"
-        else:
-            logger.warning("rn_patterns_file no encontrado: %s", raw_ref)
+                return (
+                    {},
+                    "docpact.toml",
+                    f"rn_patterns_file '{raw_ref}' no se pudo leer: {exc}",
+                )
+            return _parse_patterns_json(data), "docpact.toml", ""
+        # Declarado explícitamente pero ausente: no se hereda ningún patrón
+        # de otro proyecto; el motivo se expone en el resultado.
+        logger.warning("rn_patterns_file no encontrado: %s", raw_ref)
+        return (
+            {},
+            "",
+            (
+                f"docpact.toml declara rn_patterns_file='{raw_ref}' pero ese "
+                "archivo no existe en el proyecto"
+            ),
+        )
 
     # 2. docpact.toml [docpact.rn_patrones]
     inline = docpact_cfg.get("rn_patrones")
@@ -169,7 +185,7 @@ def _cargar_patrones(project_root: Path | None = None) -> tuple[dict[str, dict],
         patterns = {
             str(rn_id): spec for rn_id, spec in inline.items() if _es_patron(spec)
         }
-        return patterns, "docpact.toml"
+        return patterns, "docpact.toml", ""
 
     # 3. .docpact/rn_patterns.json
     default_file = root / ".docpact" / "rn_patterns.json"
@@ -178,20 +194,19 @@ def _cargar_patrones(project_root: Path | None = None) -> tuple[dict[str, dict],
             data = json.loads(default_file.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
             logger.warning("No se pudo leer %s: %s", default_file, exc)
-        else:
-            return _parse_patterns_json(data), ".docpact/rn_patterns.json"
+            return (
+                {},
+                ".docpact/rn_patterns.json",
+                f"el archivo de patrones '{default_file.name}' no se pudo leer: {exc}",
+            )
+        return _parse_patterns_json(data), ".docpact/rn_patterns.json", ""
 
     # 4. Proyecto con catálogo propio: no se heredan patrones ajenos.
     if catalogo_existe(root):
-        return {}, ""
+        return {}, "", ""
 
     # 5. Fallback público: patrones embebidos íntegros.
-    return dict(RN_PATTERNS), "embebido"
-
-
-def _load_patterns(project_root: Path | None = None) -> dict[str, dict]:
-    """Carga patrones RN del proyecto (compatibilidad: solo los patrones)."""
-    return _cargar_patrones(project_root)[0]
+    return dict(RN_PATTERNS), "embebido", ""
 
 
 def _get_patterns(project_root: Path | None = None) -> dict[str, dict]:
@@ -283,11 +298,19 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
     order es 'PASS', 'ORDER_FAIL', 'NO_CHECK', o '' (sin check definido).
     """
     root = Path(project_root)
-    patterns, fuente = _cargar_patrones(root)
+    patterns, fuente, error = _cargar_patrones(root)
     pattern = patterns.get(rn_id)
 
     if pattern is None:
-        catalogo = cargar_catalogo(root)
+        catalogo, catalogo_error = cargar_catalogo_detalle(root)
+        motivos: list[str] = []
+        if error:
+            motivos.append(error)
+        motivos.append(_motivo_sin_patron(rn_id, root, catalogo, fuente))
+        if catalogo_error:
+            motivos.append(
+                f"El catálogo explícito tampoco se pudo leer: {catalogo_error}"
+            )
         return {
             "rn_id": rn_id,
             "description": "",
@@ -296,7 +319,7 @@ def verify_rn(rn_id: str, project_root: Path) -> dict:
             "found": [],
             "missing": [],
             "order": "",
-            "reason": _motivo_sin_patron(rn_id, root, catalogo, fuente),
+            "reason": ". ".join(motivos),
             "pattern_source": "",
         }
 

@@ -235,8 +235,13 @@ class TestIsTestTrivial:
         assert _is_test_trivial("def test_foo():\n    assert 1", "test_foo") is True
 
     def test_real_assertion(self) -> None:
-        src = "def test_foo():\n    assert 1 + 1 == 2"
+        src = "def test_foo():\n    assert validar(1) == 2"
         assert _is_test_trivial(src, "test_foo") is False
+
+    def test_assert_constante_es_trivial(self) -> None:
+        """'assert 1 + 1 == 2' ya no acredita: es una expresion constante."""
+        src = "def test_foo():\n    assert 1 + 1 == 2"
+        assert _is_test_trivial(src, "test_foo") is True
 
     def test_pass_is_trivial(self) -> None:
         """'pass' is a no-op — trivial test."""
@@ -259,8 +264,12 @@ class TestDetermineStatus:
     def test_full(self, project: Path) -> None:
         """Declaracion + prueba real resoluble contra project_root → FULL."""
         _write_file(
+            project / "src" / "app.py",
+            "def foo(valor):\n    return valor * 2\n",
+        )
+        _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_foo():\n    assert 1 + 1 == 2\n",
+            "from app import foo\n\ndef test_foo():\n    assert foo(5) == 10\n",
         )
         status = _determine_status(
             "RN-001",
@@ -340,17 +349,18 @@ class TestBuildTraceability:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_validar():\n    assert 1 + 1 == 2\n",
+            "from app import validar\n\ndef test_validar():\n"
+            "    assert validar(5) == 10\n",
         )
         matrix = build_traceability(project)
         assert "RN-001" in matrix
@@ -362,12 +372,12 @@ class TestBuildTraceability:
         _write_file(
             project / "src" / "app.py",
             """\
-            def foo():
+            def foo(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-010]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         matrix = build_traceability(project)
@@ -447,17 +457,18 @@ class TestCatalogoExplicito:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_validar():\n    assert 1 + 1 == 2\n",
+            "from app import validar\n\ndef test_validar():\n"
+            "    assert validar(5) == 10\n",
         )
         matrix = build_traceability(project)
         assert set(matrix) == {"RN-001"}
@@ -482,17 +493,18 @@ class TestCatalogoExplicito:
         _write_file(
             project / "src" / "app.py",
             """\
-            def bitacora():
+            def bitacora(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-BIT-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_bit_001.py",
-            "def test_bitacora():\n    assert 1 + 1 == 2\n",
+            "from app import bitacora\n\ndef test_bitacora():\n"
+            "    assert bitacora(3) == 6\n",
         )
         matrix = build_traceability(project)
         assert "RN-BIT-001" in matrix
@@ -503,7 +515,8 @@ class TestCatalogoExplicito:
         """Sin catalogo, si el archivo trae el ID canonico no se duplica la pista."""
         _write_file(
             project / "tests" / "rn" / "test_rn_bit_001.py",
-            '# RN-BIT-001\ndef test_bit():\n    assert 1 + 1 == 2\n'
+            '# RN-BIT-001\nfrom app import validar\n\n'
+            'def test_bit():\n    assert validar(5) == 10\n'
         )
         matrix = build_traceability(project)
         assert "RN-BIT-001" in matrix
@@ -513,7 +526,8 @@ class TestCatalogoExplicito:
         """Sin catalogo ni ID canonico en el archivo, la pista si se usa."""
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            'def test_validar():\n    assert 1 + 1 == 2\n'
+            'from app import validar\n\n'
+            'def test_validar():\n    assert validar(5) == 10\n'
         )
         matrix = build_traceability(project)
         assert "RN-001" in matrix
@@ -535,11 +549,12 @@ class TestCatalogoExplicito:
         )
         _write_file(
             project / "src" / "views_gastos.py",
-            "def gastos():\n    # RN-GAS-013\n    pass\n",
+            "def gastos(valor):\n    # RN-GAS-013\n    return valor * 2\n",
         )
         _write_file(
             project / "tests" / "gotchas" / "test_compliance.py",
-            "def test_gastos():\n    assert 1 + 1 == 2\n",
+            "from views_gastos import gastos\n\ndef test_gastos():\n"
+            "    assert gastos(2) == 4\n",
         )
         matrix = build_traceability(project)
         assert "RN-GAS-013" in matrix
@@ -562,11 +577,12 @@ class TestCatalogoExplicito:
         )
         _write_file(
             project / "src" / "views_mantenciones.py",
-            "def mantenciones():\n    pass\n",
+            "def mantenciones(valor):\n    return valor * 2\n",
         )
         _write_file(
             project / "tests" / "gotchas" / "test_compliance.py",
-            "def test_mantencion():\n    assert 1 + 1 == 2\n",
+            "from views_mantenciones import mantenciones\n\n"
+            "def test_mantencion():\n    assert mantenciones(2) == 4\n",
         )
         matrix = build_traceability(project)
         assert "RN-MAN-001" in matrix
@@ -577,7 +593,8 @@ class TestCatalogoExplicito:
         """Sin catálogo se mantienen las referencias inline; con catálogo, solo IDs canónicos."""
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_x():\n    # RN-BIT\n    assert 1 + 1 == 2\n",
+            "from app import validar\n\ndef test_x():\n"
+            "    # RN-BIT\n    assert validar(5) == 10\n",
         )
         matrix = build_traceability(project)
         assert "RN-BIT" in matrix  # sin catálogo: comportamiento histórico
@@ -606,12 +623,12 @@ class TestEvidenciaSuficiente:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
@@ -654,11 +671,13 @@ class TestEvidenciaSuficiente:
         """pytest.raises cuenta como verificacion real -> FULL."""
         _write_file(
             project / "src" / "app.py",
-            'def validar():\n    """CONTRATO:\n    rn: [RN-001]\n    """\n    pass\n'
+            'def validar(valor):\n    """CONTRATO:\n    rn: [RN-001]\n    """\n'
+            '    if valor < 0:\n        raise ValueError("negativo")\n    return valor * 2\n'
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            'import pytest\n\ndef test_error():\n    with pytest.raises(ValueError):\n        raise ValueError(\'x\')\n'
+            'import pytest\n\nfrom app import validar\n\ndef test_error():\n'
+            '    with pytest.raises(ValueError):\n        validar(-1)\n'
         )
         matrix = build_traceability(project)
         assert matrix["RN-001"]["status"] == "FULL"
@@ -668,12 +687,12 @@ class TestEvidenciaSuficiente:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
@@ -689,22 +708,24 @@ class TestEvidenciaSuficiente:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
             """\
+            from app import validar
+
             def test_trivial():
                 assert True
 
             def test_real():
-                assert 1 + 1 == 2
+                assert validar(5) == 10
             """,
         )
         matrix = build_traceability(project)
@@ -725,7 +746,8 @@ class TestEvidenciaSuficiente:
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_002.py",
-            '# RN-002\ndef test_real():\n    assert 1 + 1 == 2\n'
+            '# RN-002\nfrom app import validar\n\n'
+            'def test_real():\n    assert validar(5) == 10\n'
         )
         matrix = build_traceability(project)
         archivos = [t["file"] for t in matrix["RN-002"]["test_files"]]
@@ -753,7 +775,7 @@ class TestEvidenciaSuficiente:
         )
         roto = _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            'def test_real():\n    assert 1 + 1 == 2\n'
+            'from app import validar\n\ndef test_real():\n    assert validar(5) == 10\n'
         )
         original = Path.read_text
 
@@ -827,17 +849,18 @@ class TestEvidenciaSuficiente:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         test_file = _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_real():\n    assert 1 + 1 == 2\n",
+            "from app import validar\n\ndef test_real():\n"
+            "    assert validar(5) == 10\n",
         )
         original = Path.read_text
 
@@ -861,17 +884,17 @@ class TestResolucionDeRutas:
         _write_file(
             project / "src" / "app.py",
             """\
-            def validar():
+            def validar(valor):
                 \"\"\"
                 CONTRATO:
                 rn: [RN-001]
                 \"\"\"
-                pass
+                return valor * 2
             """,
         )
         _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_real():\n    assert 1 + 1 == 2\n",
+            "from app import validar\n\ndef test_real():\n    assert validar(5) == 10\n",
         )
         otro = tmp_path / "otro"
         otro.mkdir()
@@ -884,7 +907,7 @@ class TestResolucionDeRutas:
         """Una ruta absoluta en la entrada de test se usa tal cual."""
         test_file = _write_file(
             project / "tests" / "rn" / "test_rn_001.py",
-            "def test_real():\n    assert 1 + 1 == 2\n",
+            "from app import foo\n\ndef test_real():\n    assert foo(5) == 10\n",
         )
         status = _determine_status(
             "RN-001",
@@ -940,3 +963,236 @@ class TestSalidaLegible:
         captured = capsys.readouterr()
         assert "motivo:" in captured.out
         assert "triviales" in captured.out
+
+
+# ─── DP10-v2: evidencia real y vinculo con lo declarado ───────────────────
+
+
+def _proyecto_con_rn(
+    project: Path,
+    rn_id: str = "RN-001",
+    funcion: str = "validar",
+    modulo: str = "app",
+) -> None:
+    """Escribe un modulo con una funcion que declara la RN en su CONTRATO."""
+    _write_file(
+        project / "src" / f"{modulo}.py",
+        f"""\
+def {funcion}(valor):
+    \"""
+    CONTRATO:
+    rn: [{rn_id}]
+    \"""
+    if valor < 0:
+        raise ValueError("negativo")
+    return valor * 2
+""",
+    )
+
+
+def _estado(project: Path, rn_id: str = "RN-001") -> str:
+    """Estado de cobertura de la RN en la matriz de trazabilidad."""
+    return build_traceability(project)[rn_id]["status"]
+
+
+class TestEvidenciaRealYVinculo:
+    """FULL exige verificacion real Y vinculo demostrable con lo declarado."""
+
+    @pytest.mark.parametrize(
+        "cuerpo",
+        [
+            "assert 1 + 1 == 2",
+            'assert len("abc") == 3',
+            "a = 1\nb = 1\nassert a == b",
+            "assert x == x",
+            "assert validar(5) or True",
+            "return\nassert validar(5) == 10",
+            "if True:\n    return\nassert validar(5) == 10",
+            "if False:\n    assert validar(5) == 10",
+            "for _ in []:\n    assert validar(5) == 10",
+            "def inner():\n    assert validar(5) == 10",
+            "try:\n    assert validar(5) == 10\nexcept Exception:\n    pass",
+            "with pytest.raises(ValueError):\n    raise ValueError('x')",
+        ],
+    )
+    def test_evidencia_insuficiente_es_partial(
+        self, project: Path, cuerpo: str
+    ) -> None:
+        """Sin verificacion real la RN queda PARTIAL, nunca FULL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import pytest\n\nfrom app import validar\n\n\n"
+            "def test_algo():\n" + textwrap.indent(cuerpo, "    ") + "\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_assert_unittest_trivial_es_partial(self, project: Path) -> None:
+        """self.assertEqual(1 + 1, 2) es tautologico -> PARTIAL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "class TestAlgo:\n"
+            "    def test_algo(self):\n"
+            "        self.assertEqual(1 + 1, 2)\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_skip_omitido_es_partial(self, project: Path) -> None:
+        """@pytest.mark.skip no acredita -> PARTIAL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import pytest\n\nfrom app import validar\n\n\n"
+            "@pytest.mark.skip\n"
+            "def test_algo():\n"
+            "    assert validar(5) == 10\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_pytest_skip_antes_del_assert_es_partial(self, project: Path) -> None:
+        """pytest.skip() antes del assert deja el assert muerto -> PARTIAL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import pytest\n\nfrom app import validar\n\n\n"
+            "def test_algo():\n"
+            "    pytest.skip('x')\n"
+            "    assert validar(5) == 10\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_pytest_raises_con_llamada_real_es_full(self, project: Path) -> None:
+        """with pytest.raises(ValueError): validar(-1) si acredita."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import pytest\n\nfrom app import validar\n\n\n"
+            "def test_algo():\n"
+            "    with pytest.raises(ValueError):\n"
+            "        validar(-1)\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_prueba_inutil_y_prueba_ajena_es_partial(self, project: Path) -> None:
+        """Prueba inutil + prueba ajena -> PARTIAL: ninguna esta vinculada."""
+        _proyecto_con_rn(project)
+        _write_file(project / "otro.py", "def otra_fn():\n    return 1\n")
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from otro import otra_fn\n\n\n"
+            "def test_inutil():\n"
+            "    assert True\n\n\n"
+            "def test_ajena():\n"
+            "    assert otra_fn() == 1\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_solo_prueba_ajena_es_partial(self, project: Path) -> None:
+        """Una unica prueba ajena a lo declarado -> PARTIAL."""
+        _proyecto_con_rn(project)
+        _write_file(project / "otro.py", "def otra_fn():\n    return 1\n")
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from otro import otra_fn\n\n\n"
+            "def test_ajena():\n"
+            "    assert otra_fn() == 1\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_prueba_real_vinculada_es_full(self, project: Path) -> None:
+        """Una prueba que ejercita la funcion declarada -> FULL."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_algo():\n"
+            "    assert validar(5) == 10\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_trivial_y_real_vinculada_es_full(self, project: Path) -> None:
+        """Una prueba trivial no impide FULL si hay otra vinculada y real."""
+        _proyecto_con_rn(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "from app import validar\n\n\n"
+            "def test_inutil():\n"
+            "    assert True\n\n\n"
+            "def test_real():\n"
+            "    assert validar(5) == 10\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_archivo_compartido_por_dos_rn(self, project: Path) -> None:
+        """Archivo compartido: RN-001 trivial -> PARTIAL, RN-002 real -> FULL."""
+        _proyecto_con_rn(project, "RN-001", "validar", "app")
+        _proyecto_con_rn(project, "RN-002", "validar2", "seguro")
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "def test_rn_001_trivial():\n"
+            "    assert True\n\n\n"
+            "def test_rn_002_real():\n"
+            '    """RN-002."""\n'
+            "    from seguro import validar2\n"
+            "    assert validar2(5) == 10\n",
+        )
+        matrix = build_traceability(project)
+        assert matrix["RN-001"]["status"] == "PARTIAL"
+        assert matrix["RN-002"]["status"] == "FULL"
+
+
+class TestTransparenciaDelCatalogo:
+    """Las RNs declaradas fuera del catalogo siguen visibles y explicadas."""
+
+    def test_rn_fuera_del_catalogo_lo_reporta(self, project: Path) -> None:
+        """Una RN en CONTRATO pero ausente del catalogo se explica en el motivo."""
+        _write_catalogo(
+            project,
+            {
+                "RN-BIT-001": {
+                    "must": "Bitacora interna",
+                    "files": ["src/bitacora.py"],
+                    "test_file": "tests/rn/test_rn_bit_001.py",
+                    "has_test": True,
+                    "status": "IMPLEMENTED",
+                }
+            },
+        )
+        _write_file(
+            project / "src" / "audit.py",
+            'def registrar_accion():\n    """CONTRATO:\n    rn: [RN-AUD-001]\n    """\n'
+            "    pass\n",
+        )
+        matrix = build_traceability(project)
+        assert "RN-AUD-001" in matrix
+        assert matrix["RN-AUD-001"]["status"] == "DECLARED_ONLY"
+        assert "ausente del catalogo explicito" in matrix["RN-AUD-001"]["reason"]
+
+    def test_resumen_desglosa_el_catalogo(
+        self, project: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """El resumen separa las RNs del catalogo de las que solo estan en codigo."""
+        _write_catalogo(
+            project,
+            {
+                "RN-BIT-001": {
+                    "must": "Bitacora interna",
+                    "files": ["src/bitacora.py"],
+                    "test_file": "tests/rn/test_rn_bit_001.py",
+                    "has_test": True,
+                    "status": "IMPLEMENTED",
+                }
+            },
+        )
+        _write_file(
+            project / "src" / "audit.py",
+            'def registrar_accion():\n    """CONTRATO:\n    rn: [RN-AUD-001]\n    """\n'
+            "    pass\n",
+        )
+        matrix = build_traceability(project)
+        print_traceability(matrix)
+        salida = capsys.readouterr().out
+        assert "Catalogo explicito:" in salida
+        assert "Solo en codigo:" in salida
