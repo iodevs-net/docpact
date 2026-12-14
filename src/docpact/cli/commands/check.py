@@ -484,6 +484,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def cmd_verify_rns(args: argparse.Namespace) -> int:
     """Comando verify-rn: verifica que patrones RN existan en código fuente."""
+    from docpact.checker.rn_registry import cargar_catalogo
     from docpact.checker.rn_verifier import verify_all_rns
 
     project_root = Path(args.project_root).resolve()
@@ -493,6 +494,7 @@ def cmd_verify_rns(args: argparse.Namespace) -> int:
         print(json.dumps(results, indent=2, ensure_ascii=False))
     else:
         _print_rn_results(results)
+        _print_rn_resumen_sin_patrones(project_root, results)
 
     failed = sum(1 for r in results if r["status"] == "FAIL")
     return 1 if failed else 0
@@ -504,6 +506,33 @@ def _print_rn_results(results: list) -> None:
         icono = "✅" if r["status"] == "PASS" else "❌" if r["status"] == "FAIL" else "⚠️"
         desc = r.get("description", r.get("mensaje", ""))
         print(f"{icono} {r['rn_id']}: {desc}")
+        reason = r.get("reason")
+        if reason:
+            print(f"   Motivo: {reason}")
+
+
+def _print_rn_resumen_sin_patrones(project_root: Path, results: list) -> None:
+    """Informa cuando el proyecto declara reglas pero no tiene patrones de verificacion."""
+    from docpact.checker.rn_registry import cargar_catalogo
+
+    if results:
+        return
+    catalogo = cargar_catalogo(project_root)
+    if not catalogo:
+        print("Sin patrones RN configurados en este proyecto.")
+        print(
+            "  Configura patrones en .docpact/rn_patterns.json o en "
+            "docpact.toml [docpact.rn_patterns_file]."
+        )
+        return
+    print(
+        f"El proyecto declara {len(catalogo)} reglas en el catálogo explícito "
+        "pero ninguna tiene patrón de verificación configurado."
+    )
+    print(
+        "  Configura patrones en .docpact/rn_patterns.json o en "
+        "docpact.toml [docpact.rn_patterns_file]."
+    )
 
 
 def register(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
