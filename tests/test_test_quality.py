@@ -728,3 +728,61 @@ def test_definicion_local_que_tapa_al_import_no_se_canoniza():
         is True
     )
 
+
+# ─── DP10-v2 fix v8: 'import app.core' liga la raiz del paquete ───
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        (
+            "import app.core\n"
+            "from app.core import validar\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert app.core.validar(2) == validar(2)\n"
+        ),
+        (
+            "import app.core\n"
+            "import app.core as c\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert app.core.validar(2) == c.validar(2)\n"
+        ),
+        (
+            "import app.sub\n"
+            "from app.sub import validar\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert app.sub.validar(2) == validar(2)\n"
+        ),
+    ],
+)
+def test_submodulo_importado_y_ruta_punteada_no_acreditan(codigo: str):
+    """'import app.core' liga 'app' a la raiz: la ruta punteada es la MISMA
+    funcion que el simbolo importado, asi que la igualdad no acredita."""
+    assert _evidencia_de_modulo(codigo) is False
+
+
+@pytest.mark.parametrize(
+    "codigo",
+    [
+        (
+            "import app.core\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert app.core.validar(2) == 4\n"
+        ),
+        (
+            "import app.core\n"
+            "import app.otro\n"
+            "\n"
+            "def test_algo():\n"
+            "    assert app.core.validar(2) == app.otro.validar(2)\n"
+        ),
+    ],
+)
+def test_submodulo_importado_si_acredita(codigo: str):
+    """El submodulo se canoniza sin duplicar el sufijo: la evidencia es real."""
+    assert _evidencia_de_modulo(codigo) is True
+

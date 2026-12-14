@@ -990,6 +990,25 @@ def {funcion}(valor):
     )
 
 
+def _proyecto_con_paquete(project: Path, rn_id: str = "RN-001") -> None:
+    """Paquete 'app' con 'core' declarando la RN y un subpaquete 'sub' equivalente."""
+    modulo = f"""\
+def validar(valor):
+    '''
+    CONTRATO:
+    rn: [{rn_id}]
+    '''
+    if valor < 0:
+        raise ValueError("negativo")
+    return valor * 2
+"""
+    _write_file(project / "src" / "app" / "__init__.py", "from .core import validar\n")
+    _write_file(project / "src" / "app" / "core.py", modulo)
+    _write_file(project / "src" / "app" / "otro.py", "def validar(valor):\n    return valor\n")
+    _write_file(project / "src" / "app" / "sub" / "__init__.py", "from .core import validar\n")
+    _write_file(project / "src" / "app" / "sub" / "core.py", modulo)
+
+
 def _estado(project: Path, rn_id: str = "RN-001") -> str:
     """Estado de cobertura de la RN en la matriz de trazabilidad."""
     return build_traceability(project)[rn_id]["status"]
@@ -1819,6 +1838,61 @@ class TestCadenaDeComparaciones:
 
 class TestCanonizacionDelCallee:
     """El callee se canoniza con los imports resueltos del archivo de prueba."""
+
+
+class TestImportDeSubmodulo:
+    """'import app.core' liga 'app' a la raiz del paquete, no a 'app.core'."""
+
+    @pytest.mark.parametrize(
+        "imports, cuerpo",
+        [
+            (
+                "import app.core\nfrom app.core import validar",
+                "assert app.core.validar(2) == validar(2)",
+            ),
+            (
+                "import app.core\nimport app.core as c",
+                "assert app.core.validar(2) == c.validar(2)",
+            ),
+            (
+                "import app.sub\nfrom app.sub import validar",
+                "assert app.sub.validar(2) == validar(2)",
+            ),
+        ],
+    )
+    def test_misma_funcion_por_ruta_punteada_es_partial(
+        self, project: Path, imports: str, cuerpo: str
+    ) -> None:
+        """La ruta punteada y el simbolo importado son la misma funcion."""
+        _proyecto_con_paquete(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            imports + "\n\n\ndef test_algo():\n    " + cuerpo + "\n",
+        )
+        assert _estado(project) == "PARTIAL"
+
+    def test_control_valor_real_es_full(self, project: Path) -> None:
+        """'app.core.validar(2) == 4' depende del valor: la RN queda FULL."""
+        _proyecto_con_paquete(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app.core\n\n\n"
+            "def test_algo():\n"
+            "    assert app.core.validar(2) == 4\n",
+        )
+        assert _estado(project) == "FULL"
+
+    def test_control_modulos_distintos_es_full(self, project: Path) -> None:
+        """'app.core.validar' y 'app.otro.validar' son funciones distintas."""
+        _proyecto_con_paquete(project)
+        _write_file(
+            project / "tests" / "rn" / "test_rn_001.py",
+            "import app.core\n"
+            "import app.otro\n\n\n"
+            "def test_algo():\n"
+            "    assert app.core.validar(2) == app.otro.validar(2)\n",
+        )
+        assert _estado(project) == "FULL"
 
     def test_misma_funcion_por_import_y_ruta_punteada_es_partial(
         self, project: Path

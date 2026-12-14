@@ -1255,13 +1255,20 @@ def _alias_modulos(tree: ast.Module) -> dict[str, str]:
 
     Solo los 'import' directos aliasan un MODULO: 'from app import validar'
     importa un simbolo, no un modulo.
+
+    En Python, 'import app.core' liga 'app' -> 'app' (la raiz del paquete) y
+    solo 'import app.core as c' liga 'c' -> 'app.core'. Unir el submodulo
+    a la raiz duplicaria el sufijo al canonizar 'app.core.validar'.
     """
     mapa: dict[str, str] = {}
     for nodo in ast.walk(tree):
         if isinstance(nodo, ast.Import):
             for alias in nodo.names:
-                nombre = alias.asname or alias.name.split(".")[0]
-                mapa[nombre] = alias.name
+                if alias.asname:
+                    mapa[alias.asname] = alias.name
+                else:
+                    raiz = alias.name.split(".")[0]
+                    mapa[raiz] = raiz
     return mapa
 
 
